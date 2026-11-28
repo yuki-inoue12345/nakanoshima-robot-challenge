@@ -2,15 +2,19 @@
 
 import cv2
 import numpy as np
+import pytest
 
 from ar_path_viewer.costmap_alerts import (
     CostmapAlert,
+    CostmapAlertSettings,
     CostmapAlertGate,
     CostmapAlertHistoryGate,
     evaluate_costmap_alert,
     evaluate_path_cost_alert,
     evaluate_forward_cost_alert,
     evaluate_robot_proximity_alert,
+    _minimum_polyline_corridor_distance,
+    prepare_costmap_alert_inputs,
 )
 from ar_path_viewer.costmap_minimap import CostmapMinimap, draw_costmap_minimap
 from ar_path_viewer.rendering import render_frame
@@ -18,6 +22,82 @@ from ar_path_viewer.rendering import render_frame
 
 def _path():
     return np.asarray(((0.0, 0.0, 0.0), (3.0, 0.0, 0.0)))
+
+
+def test_spatial_corridor_distance_matches_exact_distance_for_alert_evidence():
+    rng = np.random.default_rng(20261128)
+    points = rng.uniform((-2.0, -2.0), (6.0, 2.0), size=(900, 2))
+    path_x = np.linspace(0.0, 5.0, 301)
+    path = np.column_stack((path_x, 0.7 * np.sin(path_x * 2.0)))
+    # Independent brute-force reference for this bounded test case.
+    segment_start = path[:-1]
+    segment_vector = path[1:] - segment_start
+    denominator = np.einsum("ij,ij->i", segment_vector, segment_vector)
+    delta = points[:, None, :] - segment_start[None, :, :]
+    fraction = np.clip(
+        np.einsum("csi,si->cs", delta, segment_vector)
+        / np.where(denominator > 1e-12, denominator, 1.0)[None, :],
+        0.0, 1.0,
+    )
+    projected = delta - fraction[:, :, None] * segment_vector[None, :, :]
+    exact = float(np.sqrt(np.min(
+        np.einsum("csi,csi->cs", projected, projected)
+    )))
+    bounded = _minimum_polyline_corridor_distance(points, path, 0.35)
+    assert exact <= 0.35
+    assert bounded == pytest.approx(exact, abs=1e-12)
+
+    far = points + np.asarray((0.0, 10.0))
+    assert _minimum_polyline_corridor_distance(far, path, 0.35) == np.inf
+
+
+def test_prepared_alert_evidence_is_reused_without_changing_results():
+    points = np.asarray(((0.55, 0.0, 0.0), (1.0, 0.1, 0.0)))
+    costs = np.asarray((100, 85), dtype=np.int16)
+    prepared, reason = prepare_costmap_alert_inputs(points, costs)
+    assert reason == "valid"
+    direct = evaluate_robot_proximity_alert(
+        points, costs, lethal_cost_min=100
+    )
+    reused = evaluate_robot_proximity_alert(
+        points, costs, lethal_cost_min=100, prepared=prepared
+    )
+    assert reused == direct
+
+
+def test_corridor_boundary_turns_duplicates_and_unknown_cells_match_policy():
+    settings = CostmapAlertSettings(path_corridor_width_m=0.35)
+    just_inside = np.nextafter(settings.path_corridor_width_m, 0.0)
+    just_outside = np.nextafter(settings.path_corridor_width_m, np.inf)
+    turning_path = np.asarray((
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),  # duplicate point / zero-length segment
+        (1.0, 1.0, 0.0),
+    ))
+    points = np.asarray((
+        (0.5, 0.35, 0.0),       # exactly on the corridor boundary
+        (0.5, just_outside, 0.0),
+        (1.0 + just_inside, 0.5, 0.0),  # inside after the 90-degree turn
+        (0.5, 0.0, 0.0),        # unknown must not alert
+    ))
+    costs = np.asarray((60, 60, 100, -1), dtype=np.int16)
+
+    alert, reason = evaluate_path_cost_alert(
+        points, costs, turning_path,
+        high_cost_min=60, lethal_cost_min=100, settings=settings,
+    )
+    assert alert is not None
+    assert alert.kind == "lethal_path"
+    assert reason == "lethal_cost_near_path"
+    assert alert.detail == "path_distance_m=0.350"
+
+    outside, reason = evaluate_path_cost_alert(
+        points[[1, 3]], costs[[1, 3]], turning_path,
+        high_cost_min=60, lethal_cost_min=100, settings=settings,
+    )
+    assert outside is None
+    assert reason == "no_cost_near_path"
 
 
 def test_alert_precedence_distinguishes_nearby_lethal_and_high_path_cost():

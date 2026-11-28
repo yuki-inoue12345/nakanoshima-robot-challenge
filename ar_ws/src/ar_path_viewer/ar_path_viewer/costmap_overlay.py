@@ -12,6 +12,7 @@ tests reproducible without connecting to a robot.
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import time
 from typing import Callable
@@ -25,6 +26,35 @@ from .tf_adapter import quaternion_matrix_xyzw, transform_message_points
 UNKNOWN_CLASS = 0
 HIGH_COST_CLASS = 1
 LETHAL_COST_CLASS = 2
+
+
+@lru_cache(maxsize=8)
+def _costmap_cell_geometry(
+    width: int,
+    height: int,
+    resolution: float,
+    plane_height_m: float,
+    translation_xyz: tuple[float, float, float],
+    quaternion_xyzw: tuple[float, float, float, float],
+) -> np.ndarray:
+    """Return immutable cell centers for one unchanged grid geometry.
+
+    Only dimensions/resolution/origin are cached.  Cost values, message time,
+    freshness and exact-time TF remain per-message and cannot be reused.
+    """
+    count = int(width) * int(height)
+    flat = np.arange(count, dtype=np.int64)
+    rows, columns = np.divmod(flat, int(width))
+    local = np.column_stack((
+        (columns.astype(np.float64) + 0.5) * float(resolution),
+        (rows.astype(np.float64) + 0.5) * float(resolution),
+        np.full(count, float(plane_height_m), dtype=np.float64),
+    ))
+    rotation = quaternion_matrix_xyzw(quaternion_xyzw)
+    translation = np.asarray(translation_xyz, dtype=np.float64)
+    geometry = (rotation @ local.T).T + translation
+    geometry.setflags(write=False)
+    return geometry
 
 
 @dataclass(frozen=True)
@@ -747,14 +777,14 @@ def occupancy_grid_to_snapshot(
     if not np.isfinite(translation).all():
         raise ValueError("costmap origin contains NaN or Inf")
 
-    flat_all = np.arange(data.size, dtype=np.int64)
-    rows_all, columns_all = np.divmod(flat_all, width)
-    local_all = np.column_stack((
-        (columns_all.astype(np.float64) + 0.5) * resolution,
-        (rows_all.astype(np.float64) + 0.5) * resolution,
-        np.full(data.size, settings.plane_height_m, dtype=np.float64),
-    ))
-    analysis_points = (rotation @ local_all.T).T + translation
+    analysis_points = _costmap_cell_geometry(
+        width,
+        height,
+        resolution,
+        settings.plane_height_m,
+        tuple(float(value) for value in translation),
+        tuple(float(value) for value in quaternion),
+    )
 
     masks = (
         data == -1,

@@ -142,6 +142,28 @@ def test_grid_cells_keep_unknown_high_and_lethal_semantics():
     np.testing.assert_array_equal(snapshot.analysis_costs, (-1, 0, 60, 100))
 
 
+def test_unchanged_grid_geometry_is_reused_but_costs_remain_per_message():
+    settings = CostmapOverlaySettings()
+    first = occupancy_grid_to_snapshot(
+        _grid((0, 60, 100, -1), stamp=10.0), settings,
+        ros_now_sec=10.0, received_at=20.0,
+    )
+    second = occupancy_grid_to_snapshot(
+        _grid((100, 0, -1, 60), stamp=10.1), settings,
+        ros_now_sec=10.1, received_at=20.1,
+    )
+    moved = occupancy_grid_to_snapshot(
+        _grid((100, 0, -1, 60), stamp=10.2, origin=(1.0, 0.0, 0.0)),
+        settings, ros_now_sec=10.2, received_at=20.2,
+    )
+
+    assert first.analysis_points is second.analysis_points
+    assert not first.analysis_points.flags.writeable
+    assert moved.analysis_points is not first.analysis_points
+    np.testing.assert_array_equal(first.analysis_costs, (0, 60, 100, -1))
+    np.testing.assert_array_equal(second.analysis_costs, (100, 0, -1, 60))
+
+
 def test_camera_time_alignment_accepts_stationary_small_delay():
     snapshot = _single_cell_snapshot(10.0)
     aligned = align_costmap_to_image_time(

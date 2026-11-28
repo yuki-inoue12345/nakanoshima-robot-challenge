@@ -55,6 +55,7 @@ from .costmap_alerts import (
     evaluate_path_cost_alert,
     evaluate_forward_cost_alert,
     evaluate_robot_proximity_alert,
+    prepare_costmap_alert_inputs,
 )
 from .costmap_explanation import (
     CostmapExplanationSettings,
@@ -2335,6 +2336,7 @@ class ArPathViewerNode(Node):
             costmap_alert_history = None
             costmap_alert_evaluation = "unavailable"
             costmap_alert_reason = "disabled_by_configuration"
+            costmap_alert_evidence = None
             alert_gate = getattr(self, "_costmap_alert_gate", None)
             if alert_gate is None:
                 alert_gate = CostmapAlertGate(0.0, clock=self._ros_now_sec)
@@ -3181,6 +3183,16 @@ class ArPathViewerNode(Node):
                 )
                 candidate = None
                 if semantic_inputs_available:
+                    costmap_alert_evidence, evidence_reason = (
+                        prepare_costmap_alert_inputs(
+                            costmap_analysis_points_base,
+                            costmap_snapshot.analysis_costs,
+                        )
+                    )
+                    if costmap_alert_evidence is None:
+                        semantic_inputs_available = False
+                        costmap_alert_reason = evidence_reason
+                if semantic_inputs_available:
                     # Robot-proximity evidence is a property of the fresh,
                     # exact-time Local Costmap.  It does not require a real
                     # Path, so a temporarily unavailable /plan must not hide
@@ -3194,6 +3206,7 @@ class ArPathViewerNode(Node):
                                 self._costmap_settings.lethal_cost_min
                             ),
                             settings=self._costmap_alert_settings,
+                            prepared=costmap_alert_evidence,
                         )
                     )
                     if candidate is None:
@@ -3206,6 +3219,7 @@ class ArPathViewerNode(Node):
                                 high_cost_min=self._costmap_settings.high_cost_min,
                                 lethal_cost_min=self._costmap_settings.lethal_cost_min,
                                 settings=self._costmap_alert_settings,
+                                prepared=costmap_alert_evidence,
                             )
                         )
                 if candidate is not None:
@@ -3253,6 +3267,7 @@ class ArPathViewerNode(Node):
                         high_cost_min=self._costmap_settings.high_cost_min,
                         lethal_cost_min=self._costmap_settings.lethal_cost_min,
                         settings=self._costmap_alert_settings,
+                        prepared=costmap_alert_evidence,
                     )
                     if candidate is None:
                         # A complete exact-time robot/path evaluation found no

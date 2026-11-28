@@ -66,33 +66,121 @@ class CostmapAlert:
     detail: str
 
 
-def _minimum_polyline_distance(points_xy: np.ndarray, path_xy: np.ndarray) -> np.ndarray:
-    if len(path_xy) < 2:
-        return np.full(len(points_xy), np.inf, dtype=np.float64)
-    result = np.full(len(points_xy), np.inf, dtype=np.float64)
-    first = np.asarray(path_xy[:-1], dtype=np.float64)
-    vectors = np.asarray(path_xy[1:] - path_xy[:-1], dtype=np.float64)
+@dataclass(frozen=True)
+class PreparedCostmapEvidence:
+    """One validated robot-frame Costmap view shared within a render tick.
+
+    The Viewer evaluates proximity, forward, and Path evidence in sequence.
+    Keeping this immutable view avoids scanning the same 65k-point geometry
+    for finiteness three times without retaining anything across image/TF
+    timestamps.
+    """
+
+    points: np.ndarray
+    values: np.ndarray
+    x: np.ndarray
+    y: np.ndarray
+
+
+def _minimum_polyline_corridor_distance(
+    points_xy: np.ndarray,
+    path_xy: np.ndarray,
+    corridor_m: float,
+) -> float:
+    """Return the exact minimum when it lies inside ``corridor_m``.
+
+    Alert evaluation only needs a distance when a Costmap cell is inside the
+    configured corridor.  The old implementation materialized a
+    ``512 x path_segments x 2`` tensor for every point chunk, including pairs
+    whose axis-aligned bounds proved they could not be close.  Long reference
+    paths could consequently allocate tens of MiB and stall a camera tick.
+
+    A corridor-sized spatial index limits exact point-to-segment calculations
+    to bins intersecting each segment's expanded bounds.  Every pair whose
+    Euclidean distance is at most the corridor is necessarily in those bounds,
+    so alert/no-alert and the reported in-corridor minimum remain exact.  If no
+    such pair exists, infinity is sufficient and avoids computing irrelevant
+    far-away distances.
+    """
+    points = np.asarray(points_xy, dtype=np.float64)
+    path = np.asarray(path_xy, dtype=np.float64)
+    corridor = float(corridor_m)
+    if (
+        points.ndim != 2 or points.shape[1] != 2
+        or path.ndim != 2 or path.shape[1] != 2
+        or len(points) == 0 or len(path) < 2
+        or not math.isfinite(corridor) or corridor <= 0.0
+    ):
+        return math.inf
+
+    inverse_cell = 1.0 / corridor
+    coordinates = np.floor(points * inverse_cell).astype(np.int64)
+    order = np.lexsort((coordinates[:, 1], coordinates[:, 0]))
+    sorted_coordinates = coordinates[order]
+    starts = np.flatnonzero(np.r_[
+        True,
+        np.any(sorted_coordinates[1:] != sorted_coordinates[:-1], axis=1),
+    ])
+    ends = np.r_[starts[1:], len(order)]
+    bins = {
+        (int(sorted_coordinates[start, 0]), int(sorted_coordinates[start, 1])):
+        order[start:end]
+        for start, end in zip(starts, ends)
+    }
+
+    first = path[:-1]
+    vectors = path[1:] - path[:-1]
     denominator = np.einsum("ij,ij->i", vectors, vectors)
-    valid_segment = denominator > 1e-12
-    safe_denominator = np.where(valid_segment, denominator, 1.0)
-    # Vectorize over Path segments.  The previous Python inner loop made one
-    # complete Costmap alert evaluation proportional to hundreds of Python
-    # calls per frame.  Bounded chunks preserve exact point-to-segment
-    # distances while keeping temporary arrays below a few MiB.
-    for start in range(0, len(points_xy), 512):
-        chunk = np.asarray(points_xy[start:start + 512], dtype=np.float64)
-        delta = chunk[:, None, :] - first[None, :, :]
-        fraction = np.einsum("csi,si->cs", delta, vectors)
-        fraction = np.clip(fraction / safe_denominator[None, :], 0.0, 1.0)
-        projected_delta = delta - fraction[:, :, None] * vectors[None, :, :]
-        distance_sq = np.einsum(
-            "csi,csi->cs", projected_delta, projected_delta
+    corridor_squared = corridor * corridor
+    best_squared = corridor_squared
+    found = False
+    for segment_index, (origin, vector) in enumerate(zip(first, vectors)):
+        endpoint = origin + vector
+        lower = np.floor(
+            (np.minimum(origin, endpoint) - corridor) * inverse_cell
+        ).astype(np.int64)
+        upper = np.floor(
+            (np.maximum(origin, endpoint) + corridor) * inverse_cell
+        ).astype(np.int64)
+        # A malformed/very long segment must not cause an unbounded Python bin
+        # walk.  Falling back to all already-bounded candidate points preserves
+        # exactness and is cheaper for that case.
+        bin_count = int(
+            (upper[0] - lower[0] + 1) * (upper[1] - lower[1] + 1)
         )
-        if not np.all(valid_segment):
-            point_distance_sq = np.einsum("csi,csi->cs", delta, delta)
-            distance_sq[:, ~valid_segment] = point_distance_sq[:, ~valid_segment]
-        result[start:start + len(chunk)] = np.sqrt(np.min(distance_sq, axis=1))
-    return result
+        groups = []
+        if bin_count <= max(64, len(bins) * 2):
+            groups = [
+                bins[key]
+                for x_bin in range(int(lower[0]), int(upper[0]) + 1)
+                for y_bin in range(int(lower[1]), int(upper[1]) + 1)
+                if (key := (x_bin, y_bin)) in bins
+            ]
+        indices = (
+            np.arange(len(points), dtype=np.int64)
+            if not groups and bin_count > max(64, len(bins) * 2)
+            else (
+                groups[0] if len(groups) == 1
+                else np.concatenate(groups) if groups
+                else np.empty((0,), dtype=np.int64)
+            )
+        )
+        if len(indices) == 0:
+            continue
+        delta = points[indices] - origin
+        if denominator[segment_index] > 1e-12:
+            fraction = np.clip(
+                (delta @ vector) / denominator[segment_index], 0.0, 1.0
+            )
+            delta = delta - fraction[:, None] * vector
+        distance_squared = np.einsum("ij,ij->i", delta, delta)
+        minimum_squared = float(np.min(distance_squared))
+        if minimum_squared <= best_squared:
+            best_squared = minimum_squared
+            found = True
+            if minimum_squared == 0.0:
+                return 0.0
+    return math.sqrt(best_squared) if found else math.inf
 
 
 def _corridor_candidates(
@@ -115,11 +203,17 @@ def evaluate_costmap_alert(
     settings: CostmapAlertSettings = CostmapAlertSettings(),
 ) -> tuple[CostmapAlert | None, str]:
     """Return the strongest observation supported by synchronized inputs."""
+    prepared, prepared_reason = prepare_costmap_alert_inputs(
+        points_in_base, costs
+    )
+    if prepared is None:
+        return None, prepared_reason
     nearby, nearby_reason = evaluate_robot_proximity_alert(
         points_in_base,
         costs,
         lethal_cost_min=lethal_cost_min,
         settings=settings,
+        prepared=prepared,
     )
     if nearby is not None:
         return nearby, nearby_reason
@@ -130,6 +224,7 @@ def evaluate_costmap_alert(
         high_cost_min=high_cost_min,
         lethal_cost_min=lethal_cost_min,
         settings=settings,
+        prepared=prepared,
     )
     return path_alert, path_reason
 
@@ -146,12 +241,28 @@ def _validated_costmap_arrays(
     return points, values, "valid"
 
 
+def prepare_costmap_alert_inputs(
+    points_in_base: np.ndarray, costs: np.ndarray
+) -> tuple[PreparedCostmapEvidence | None, str]:
+    """Validate once for all Costmap alert checks in the current frame."""
+    points, values, reason = _validated_costmap_arrays(points_in_base, costs)
+    if points is None or values is None:
+        return None, reason
+    return PreparedCostmapEvidence(
+        points=points,
+        values=values,
+        x=points[:, 0],
+        y=points[:, 1],
+    ), "valid"
+
+
 def evaluate_robot_proximity_alert(
     points_in_base: np.ndarray,
     costs: np.ndarray,
     *,
     lethal_cost_min: int,
     settings: CostmapAlertSettings = CostmapAlertSettings(),
+    prepared: PreparedCostmapEvidence | None = None,
 ) -> tuple[CostmapAlert | None, str]:
     """Evaluate exact-time lethal cells near the footprint without a Path.
 
@@ -160,9 +271,11 @@ def evaluate_robot_proximity_alert(
     person, that a collision will occur, or why Nav2 chose a route.
     """
     settings.validate()
-    points, values, reason = _validated_costmap_arrays(points_in_base, costs)
-    if points is None or values is None:
-        return None, reason
+    if prepared is None:
+        prepared, reason = prepare_costmap_alert_inputs(points_in_base, costs)
+        if prepared is None:
+            return None, reason
+    points, values = prepared.points, prepared.values
     # An obstacle beside a corridor is not an obstacle in the robot's
     # *forward swept corridor*. Preserve footprint overlap and a narrow
     # forward margin, but reject lethal cells on distant lateral walls.
@@ -172,8 +285,7 @@ def evaluate_robot_proximity_alert(
         if settings.forward_half_width_m is None
         else max(settings.robot_half_width_m, settings.forward_half_width_m)
     )
-    x = points[:, 0]
-    y = points[:, 1]
+    x, y = prepared.x, prepared.y
     relevant = (
         (x >= 0.0)
         & (np.abs(y) <= half_width)
@@ -212,6 +324,7 @@ def evaluate_forward_cost_alert(
     high_cost_min: int,
     lethal_cost_min: int,
     settings: CostmapAlertSettings = CostmapAlertSettings(),
+    prepared: PreparedCostmapEvidence | None = None,
 ) -> tuple[CostmapAlert | None, str]:
     """Amber-only notice for a fresh Costmap cell in the forward corridor.
 
@@ -221,11 +334,12 @@ def evaluate_forward_cost_alert(
     and side-wall cells to avoid calling all nearby inflation a hazard.
     """
     settings.validate()
-    points, values, reason = _validated_costmap_arrays(points_in_base, costs)
-    if points is None or values is None:
-        return None, reason
-    x = points[:, 0]
-    y = points[:, 1]
+    if prepared is None:
+        prepared, reason = prepare_costmap_alert_inputs(points_in_base, costs)
+        if prepared is None:
+            return None, reason
+    points, values = prepared.points, prepared.values
+    x, y = prepared.x, prepared.y
     start = settings.robot_half_length_m + settings.nearby_lethal_distance_m
     half_width = (
         settings.robot_half_width_m + 0.25
@@ -258,12 +372,15 @@ def evaluate_path_cost_alert(
     high_cost_min: int,
     lethal_cost_min: int,
     settings: CostmapAlertSettings = CostmapAlertSettings(),
+    prepared: PreparedCostmapEvidence | None = None,
 ) -> tuple[CostmapAlert | None, str]:
     """Evaluate cost near one strictly synchronized real Path."""
     settings.validate()
-    points, values, reason = _validated_costmap_arrays(points_in_base, costs)
-    if points is None or values is None:
-        return None, reason
+    if prepared is None:
+        prepared, reason = prepare_costmap_alert_inputs(points_in_base, costs)
+        if prepared is None:
+            return None, reason
+    points, values = prepared.points, prepared.values
     path = np.asarray(path_points_base, dtype=np.float64)
     if path.ndim != 2 or path.shape[1] != 3 or len(path) < 2:
         return None, "real_path_unavailable"
@@ -277,9 +394,9 @@ def evaluate_path_cost_alert(
             points[lethal, :2], path[:, :2], settings.path_corridor_width_m
         )
         if len(candidates):
-            minimum = float(np.min(_minimum_polyline_distance(
-                candidates, path[:, :2]
-            )))
+            minimum = _minimum_polyline_corridor_distance(
+                candidates, path[:, :2], settings.path_corridor_width_m
+            )
             if minimum <= settings.path_corridor_width_m:
                 return CostmapAlert(
                     "LETHAL COST NEAR PATH", "lethal_path",
@@ -290,9 +407,9 @@ def evaluate_path_cost_alert(
             points[high, :2], path[:, :2], settings.path_corridor_width_m
         )
         if len(candidates):
-            minimum = float(np.min(_minimum_polyline_distance(
-                candidates, path[:, :2]
-            )))
+            minimum = _minimum_polyline_corridor_distance(
+                candidates, path[:, :2], settings.path_corridor_width_m
+            )
             if minimum <= settings.path_corridor_width_m:
                 return CostmapAlert(
                     "HIGH COST NEAR PATH", "high_path",
