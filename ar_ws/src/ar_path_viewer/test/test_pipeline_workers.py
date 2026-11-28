@@ -128,6 +128,25 @@ class SlowWriter:
         self.released = True
 
 
+class AbortableBlockedWriter:
+    def __init__(self):
+        self.entered = threading.Event()
+        self.unblocked = threading.Event()
+        self.aborted = False
+        self.released = False
+
+    def write(self, _frame):
+        self.entered.set()
+        self.unblocked.wait(2.0)
+
+    def abort(self):
+        self.aborted = True
+        self.unblocked.set()
+
+    def release(self):
+        self.released = True
+
+
 def test_one_second_encoder_stall_never_blocks_camera_render_submitter():
     output = SlowWriter(delay=1.0, delay_writes=1)
     writer = AsyncPacedVideoWriter(output, 30.0)
@@ -160,6 +179,22 @@ def test_encoder_failure_isolated_and_future_frames_are_rejected():
     assert time.monotonic() - started < 0.02
     writer.release()
     assert output.released
+
+
+def test_shutdown_timeout_aborts_only_wedged_encoder_and_reaps_worker():
+    output = AbortableBlockedWriter()
+    writer = AsyncPacedVideoWriter(
+        output, 30.0, shutdown_join_timeout_sec=0.05
+    )
+    assert writer.write(np.zeros((2, 2, 3), np.uint8))
+    assert output.entered.wait(0.5)
+    started = time.monotonic()
+    writer.release()
+    assert time.monotonic() - started < 1.0
+    assert output.aborted
+    assert output.released
+    assert not writer.worker_alive
+    assert writer.error_reason == "video_writer_shutdown_timeout"
 
 
 def test_encoder_metrics_are_safe_during_concurrent_diagnostics_reads():

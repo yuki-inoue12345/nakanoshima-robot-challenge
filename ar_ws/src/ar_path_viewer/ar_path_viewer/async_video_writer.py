@@ -17,10 +17,17 @@ class AsyncPacedVideoWriter:
     explicitly counted duplicate output slots when encoding recovers.
     """
 
-    def __init__(self, writer, fps, *, clock=time.monotonic):
+    def __init__(
+        self, writer, fps, *, clock=time.monotonic,
+        shutdown_join_timeout_sec=5.0,
+    ):
         self.fps = float(fps)
         if not math.isfinite(self.fps) or self.fps <= 0.0:
             raise ValueError("video FPS must be finite and positive")
+        self._shutdown_join_timeout_sec = float(shutdown_join_timeout_sec)
+        if (not math.isfinite(self._shutdown_join_timeout_sec)
+                or self._shutdown_join_timeout_sec <= 0.0):
+            raise ValueError("shutdown join timeout must be finite and positive")
         self._paced = PacedVideoWriter(writer, self.fps, clock=clock)
         self._condition = threading.Condition()
         self._latest = None
@@ -157,6 +164,24 @@ class AsyncPacedVideoWriter:
     def worker_alive(self):
         return self._thread.is_alive()
 
+    @property
+    def backend_name(self):
+        return getattr(self._paced.writer, "backend_name", "opencv_video_writer")
+
+    @property
+    def fsync_count(self):
+        return int(getattr(self._paced.writer, "fsync_count", 0))
+
+    @property
+    def max_fsync_duration_sec(self):
+        return float(getattr(
+            self._paced.writer, "max_fsync_duration_sec", 0.0
+        ))
+
+    @property
+    def finalized(self):
+        return bool(getattr(self._paced.writer, "finalized", False))
+
     def release(self):
         with self._condition:
             if self._released:
@@ -164,6 +189,17 @@ class AsyncPacedVideoWriter:
             self._released = True
             self._stop = True
             self._condition.notify_all()
-        self._thread.join(timeout=5.0)
-        if self._thread.is_alive() and not self.error_reason:
-            self.error_reason = "video_writer_shutdown_timeout"
+        self._thread.join(timeout=self._shutdown_join_timeout_sec)
+        if self._thread.is_alive():
+            # A wedged encoder may be blocking a pipe write.  Ask supported
+            # sinks to kill only their own encoder, then give the worker one
+            # bounded chance to run its normal finally/release path.
+            abort = getattr(self._paced.writer, "abort", None)
+            if callable(abort):
+                try:
+                    abort()
+                except BaseException:
+                    pass
+                self._thread.join(timeout=1.0)
+            if not self.error_reason:
+                self.error_reason = "video_writer_shutdown_timeout"

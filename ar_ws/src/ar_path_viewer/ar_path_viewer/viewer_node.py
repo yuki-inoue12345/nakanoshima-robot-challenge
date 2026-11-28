@@ -3,6 +3,7 @@
 import math
 from dataclasses import replace
 from pathlib import Path
+import signal
 import threading
 import time
 import traceback
@@ -45,6 +46,7 @@ from .costmap_path_sync import (
     follower_goal_identity,
 )
 from .async_video_writer import AsyncPacedVideoWriter
+from .fragmented_mp4_writer import FragmentedMp4Writer
 from .costmap_alerts import (
     CostmapAlert,
     CostmapAlertGate,
@@ -65,6 +67,7 @@ from .display_window import (
     ACTION_COPY_LOG,
     ACTION_TOGGLE_ROBOT_VIEW,
     ACTION_VIEW_LOG,
+    DisplayWindowClosed,
     DisplayWindow,
 )
 from .image_source import SimulationSource, make_image_source
@@ -272,6 +275,18 @@ class ArPathViewerNode(Node):
             "display_height": 720,
             "output_video": "",
             "fps": 20.0,
+            # One-file crash-tolerant MP4. Completed one-second fragments do
+            # not depend on a trailer written during normal shutdown.
+            "recording_backend": "fragmented_mp4",
+            "recording_fragment_duration_sec": 1.0,
+            # Fragment commits make the file structurally recoverable; this
+            # separate cadence limits exposure to the OS write cache.
+            "recording_fsync_interval_sec": 2.0,
+            "recording_shutdown_timeout_sec": 3.0,
+            # Matches the approximate bitrate of the confirmed playable
+            # 2026-11-28 OpenCV/mp4v recording without reducing resolution/fps.
+            "recording_mpeg4_bitrate_bps": 3000000,
+            "recording_ffmpeg_binary": "ffmpeg",
             "diagnostic_logging": True,
             "diagnostic_log_interval_sec": 5.0,
             "log_output": "",
@@ -1059,14 +1074,47 @@ class ArPathViewerNode(Node):
             return None
         destination = Path(path).expanduser()
         destination.parent.mkdir(parents=True, exist_ok=True)
-        writer = cv2.VideoWriter(
-            str(destination), cv2.VideoWriter_fourcc(*"mp4v"), fps,
-            (self._intrinsics.width, self._intrinsics.height),
-        )
-        if not writer.isOpened():
-            self._log_error(f"Cannot open output video: {destination}")
-            writer.release()
+        backend = self._str("recording_backend").strip()
+        if backend != "fragmented_mp4":
+            self._log_error(
+                "Unsupported recording_backend="
+                f"{backend!r}; recording disabled without unsafe fallback"
+            )
             return None
+        try:
+            writer = FragmentedMp4Writer(
+                destination,
+                fps,
+                (self._intrinsics.width, self._intrinsics.height),
+                ffmpeg_binary=self._str("recording_ffmpeg_binary"),
+                fragment_duration_sec=self._float(
+                    "recording_fragment_duration_sec"
+                ),
+                fsync_interval_sec=self._float(
+                    "recording_fsync_interval_sec"
+                ),
+                shutdown_timeout_sec=self._float(
+                    "recording_shutdown_timeout_sec"
+                ),
+                bitrate_bps=self._int("recording_mpeg4_bitrate_bps"),
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._log_error(
+                "Cannot open crash-tolerant output video "
+                f"{destination}: {type(exc).__name__}: {exc}; "
+                "AR display continues without recording"
+            )
+            return None
+        self._log_info(
+            "recording_configuration "
+            "backend=ffmpeg_fragmented_mp4 codec=mp4v "
+            f"fragment_sec={writer.fragment_duration_sec:.3f} "
+            f"fsync_sec={writer.fsync_interval_sec:.3f} "
+            f"shutdown_timeout_sec={writer.shutdown_timeout_sec:.3f} "
+            f"bitrate_bps={writer.bitrate_bps} "
+            f"fps={fps:.3f} size={self._intrinsics.width}x"
+            f"{self._intrinsics.height} path={str(destination)!r}"
+        )
         return AsyncPacedVideoWriter(writer, fps)
 
     def _handle_display_action(self, action: str) -> None:
@@ -1171,6 +1219,22 @@ class ArPathViewerNode(Node):
             return False
         try:
             key_code = display_window.show_and_poll(frame)
+        except DisplayWindowClosed as exc:
+            self._log_info(str(exc))
+            try:
+                display_window.close()
+            finally:
+                lock = getattr(self, "_ui_state_lock", None)
+                if lock is None:
+                    self._display = False
+                    self._display_window = None
+                else:
+                    with lock:
+                        self._display = False
+                        self._display_window = None
+            self._request_shutdown("GUI window closed")
+            ArPathViewerNode._poll_log_gui(self)
+            return False
         except (AttributeError, RuntimeError, cv2.error) as exc:
             self._log_warning(
                 f"OpenCV display failed; recording continues: {exc}"
@@ -3558,6 +3622,16 @@ class ArPathViewerNode(Node):
                 self._log_warning(
                     f"Video writer shutdown status: {writer_error}"
                 )
+            else:
+                self._log_info(
+                    "Video writer shutdown status: finalized "
+                    f"backend={getattr(self._writer, 'backend_name', 'unknown')} "
+                    f"verified={getattr(self._writer, 'finalized', False)} "
+                    f"frames={getattr(self._writer, 'frames_written', 0)} "
+                    f"fsync_count={getattr(self._writer, 'fsync_count', 0)} "
+                    "max_fsync_ms="
+                    f"{1000.0 * getattr(self._writer, 'max_fsync_duration_sec', 0.0):.3f}"
+                )
             self._writer = None
         if self._display_window is not None:
             self._display_window.close()
@@ -3626,6 +3700,7 @@ def perception_toggle_key(key_code: int):
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = ArPathViewerNode()
+    signal_handlers = install_termination_signal_handlers(node)
     # HighGUI requires window creation, imshow/waitKey, and destruction on one
     # thread (the process main thread on Qt/GTK).  ROS callbacks therefore run
     # in this background executor while the main thread pumps the GUI below.
@@ -3659,6 +3734,11 @@ def main(args=None) -> None:
     pending_failure: BaseException | None = None
     try:
         node.run_main_thread_ui(executor_done)
+        signal_reason = getattr(node, "_termination_signal_reason", "")
+        if signal_reason:
+            node._log_info(
+                "AR Path Viewer shutdown requested: " + signal_reason
+            )
         if executor_failure:
             pending_failure, failure_traceback = executor_failure[0]
             node._log_error(
@@ -3703,6 +3783,7 @@ def main(args=None) -> None:
             shutdown_ros_context()
         except KeyboardInterrupt:
             pass
+        restore_termination_signal_handlers(signal_handlers)
     if pending_failure is not None:
         raise pending_failure
 
@@ -3710,3 +3791,28 @@ def main(args=None) -> None:
 def shutdown_ros_context() -> None:
     """Idempotently shut down rclpy after node destruction."""
     rclpy.try_shutdown()
+
+
+def install_termination_signal_handlers(node) -> dict[int, object]:
+    """Turn TERM/HUP into a bounded main-loop exit, never resource cleanup.
+
+    Python invokes these handlers on its main thread. They only set two Python
+    fields; encoder finalization remains in the ordinary main-thread ``finally``
+    path. SIGKILL and power loss are handled by fragmented MP4 independently.
+    """
+    previous: dict[int, object] = {}
+
+    def request_exit(signum, _frame) -> None:
+        if not getattr(node, "_shutdown_requested", False):
+            node._termination_signal_reason = signal.Signals(signum).name
+            node._shutdown_requested = True
+
+    for signum in (signal.SIGHUP, signal.SIGTERM):
+        previous[signum] = signal.getsignal(signum)
+        signal.signal(signum, request_exit)
+    return previous
+
+
+def restore_termination_signal_handlers(previous: dict[int, object]) -> None:
+    for signum, handler in previous.items():
+        signal.signal(signum, handler)

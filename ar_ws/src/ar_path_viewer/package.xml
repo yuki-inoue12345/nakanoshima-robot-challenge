@@ -18,6 +18,9 @@
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>python3-tk</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
+  <!-- FFmpeg fragmented MP4 preserves completed recording fragments even
+       when Viewer cannot execute its normal shutdown path. -->
+  <exec_depend>ffmpeg</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
 

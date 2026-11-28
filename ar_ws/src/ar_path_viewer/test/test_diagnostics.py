@@ -262,6 +262,12 @@ def test_camera_pipeline_separates_source_gui_and_recording_cadence():
         pending_frames=4, discarded_frames=0, recorded=True,
         source_metrics=source, target_fps=30.0,
         recording_output_frames=1, recording_duplicate_frames=0,
+        recording_writer_metrics=SimpleNamespace(
+            submitted_frames=1, replaced_frames=0,
+            encode_duration_sec=0.002, max_encode_duration_sec=0.003,
+            error_reason='', backend_name='ffmpeg_fragmented_mp4',
+            fsync_count=1, max_fsync_duration_sec=0.004,
+        ),
     )
     reporter.camera_frame_presented(
         new_frame=True, source_timestamp_monotonic_sec=99.97,
@@ -293,6 +299,8 @@ def test_camera_pipeline_separates_source_gui_and_recording_cadence():
     assert "gui_presents=3 gui_new_frames=2 gui_duplicates=1" in text
     assert "gui_deadline_misses=1" in text
     assert "requested_capture_fps=30.0 effective_capture_fps=30.0" in text
+    assert "recording_backend=ffmpeg_fragmented_mp4" in text
+    assert "recording_fsync_count=1 recording_fsync_max_ms=4.0" in text
 
 
 @pytest.mark.parametrize(

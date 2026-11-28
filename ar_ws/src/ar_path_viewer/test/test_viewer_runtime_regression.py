@@ -1,5 +1,7 @@
 from types import SimpleNamespace
+import shutil
 import threading
+import time
 
 import cv2
 import numpy as np
@@ -1058,6 +1060,37 @@ def test_keyboard_exit_records_frame_and_releases_resources_once(monkeypatch):
     assert writer.release_count == 1
     assert source.close_count == 1
     assert display_window.close_count == 1
+
+
+def test_window_manager_close_requests_normal_shutdown_without_inline_release(
+    monkeypatch,
+):
+    class ClosedWindow(RecordingDisplayWindow):
+        def show_and_poll(self, frame):
+            self.frames.append(frame.copy())
+            raise viewer_node.DisplayWindowClosed("AR Path Viewer window was closed")
+
+    fake = make_viewer()
+    writer = fake._writer
+    source = fake._image_source
+    fake._display = True
+    fake._display_window = ClosedWindow()
+    fake._request_shutdown = lambda reason: viewer_node.ArPathViewerNode._request_shutdown(
+        fake, reason
+    )
+    shutdown_calls = []
+    monkeypatch.setattr(
+        viewer_node, "shutdown_ros_context", lambda: shutdown_calls.append(True)
+    )
+    shown = viewer_node.ArPathViewerNode._process_display_frame(
+        fake, np.zeros((480, 640, 3), np.uint8)
+    )
+    assert not shown
+    assert fake._shutdown_requested
+    assert shutdown_calls == [True]
+    assert writer.release_count == 0
+    assert source.close_count == 0
+    assert fake._display_window is None
     assert shutdown_calls == [True]
 
 
@@ -1617,6 +1650,93 @@ def test_shutdown_uses_try_shutdown(monkeypatch):
     monkeypatch.setattr(viewer_node.rclpy, "try_shutdown", lambda: calls.append(True))
     viewer_node.shutdown_ros_context()
     assert calls == [True]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg unavailable")
+def test_viewer_recording_factory_uses_fragmented_mp4_and_logs_contract(tmp_path):
+    values = {
+        "recording_backend": "fragmented_mp4",
+        "recording_ffmpeg_binary": "ffmpeg",
+        "recording_fragment_duration_sec": 0.5,
+        "recording_fsync_interval_sec": 0.25,
+        "recording_shutdown_timeout_sec": 3.0,
+        "recording_mpeg4_bitrate_bps": 3000000,
+    }
+    records = []
+    fake = SimpleNamespace(
+        _intrinsics=SimpleNamespace(width=64, height=48),
+        _str=lambda name: str(values[name]),
+        _float=lambda name: float(values[name]),
+        _int=lambda name: int(values[name]),
+        _log_info=lambda message: records.append(("info", message)),
+        _log_error=lambda message: records.append(("error", message)),
+    )
+    destination = tmp_path / "viewer.mp4"
+    writer = viewer_node.ArPathViewerNode._make_writer(
+        fake, str(destination), 20.0
+    )
+    assert writer is not None
+    for value in range(15):
+        assert writer.write(np.full((48, 64, 3), value, np.uint8))
+        time.sleep(0.05)
+    writer.release()
+    assert writer.finalized
+    assert any(
+        level == "info" and "backend=ffmpeg_fragmented_mp4" in message
+        for level, message in records
+    )
+    capture = cv2.VideoCapture(str(destination))
+    assert capture.isOpened()
+    assert capture.read()[0]
+    capture.release()
+
+
+def test_viewer_recording_factory_disables_only_recording_without_ffmpeg(tmp_path):
+    values = {
+        "recording_backend": "fragmented_mp4",
+        "recording_ffmpeg_binary": "missing-koko-ffmpeg",
+        "recording_fragment_duration_sec": 1.0,
+        "recording_fsync_interval_sec": 2.0,
+        "recording_shutdown_timeout_sec": 3.0,
+        "recording_mpeg4_bitrate_bps": 3000000,
+    }
+    records = []
+    fake = SimpleNamespace(
+        _intrinsics=SimpleNamespace(width=64, height=48),
+        _str=lambda name: str(values[name]),
+        _float=lambda name: float(values[name]),
+        _int=lambda name: int(values[name]),
+        _log_info=lambda message: records.append(("info", message)),
+        _log_error=lambda message: records.append(("error", message)),
+    )
+    writer = viewer_node.ArPathViewerNode._make_writer(
+        fake, str(tmp_path / "missing.mp4"), 20.0
+    )
+    assert writer is None
+    assert any(
+        level == "error" and "AR display continues without recording" in message
+        for level, message in records
+    )
+
+
+def test_term_and_hup_handlers_only_request_main_thread_shutdown():
+    fake = SimpleNamespace(_shutdown_requested=False)
+    previous = viewer_node.install_termination_signal_handlers(fake)
+    try:
+        hup_handler = viewer_node.signal.getsignal(viewer_node.signal.SIGHUP)
+        assert callable(hup_handler)
+        hup_handler(viewer_node.signal.SIGHUP, None)
+        assert fake._shutdown_requested
+        assert fake._termination_signal_reason == "SIGHUP"
+        # A later signal cannot replace the original diagnostic reason and no
+        # writer/resource release is attempted from either signal callback.
+        term_handler = viewer_node.signal.getsignal(viewer_node.signal.SIGTERM)
+        term_handler(viewer_node.signal.SIGTERM, None)
+        assert fake._termination_signal_reason == "SIGHUP"
+    finally:
+        viewer_node.restore_termination_signal_handlers(previous)
+    for signum, handler in previous.items():
+        assert viewer_node.signal.getsignal(signum) == handler
 
 
 def test_unverified_finished_does_not_render_route_complete(monkeypatch):

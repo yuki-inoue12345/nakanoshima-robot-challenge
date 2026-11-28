@@ -19,6 +19,7 @@ from ar_path_viewer.display_window import (
     ACTION_VIEW_LOG,
     CONTROL_BAR_HEIGHT,
     DisplayWindow,
+    DisplayWindowClosed,
     compose_display_frame,
     fit_frame_to_window,
     is_fullscreen_key,
@@ -771,6 +772,7 @@ class FakeHighGui:
     WINDOW_GUI_NORMAL = 0x10
     WINDOW_FULLSCREEN = 1
     WND_PROP_FULLSCREEN = 0
+    WND_PROP_VISIBLE = 4
     EVENT_LBUTTONUP = 4
 
     def __init__(self, keys):
@@ -782,6 +784,7 @@ class FakeHighGui:
         self.destroyed = []
         self.mouse_callback = None
         self.image_rect = (0, 0, 1000, 600)
+        self.visible = 1.0
 
     def namedWindow(self, name, flags):
         self.named.append((name, flags))
@@ -791,6 +794,9 @@ class FakeHighGui:
 
     def getWindowImageRect(self, name):
         return self.image_rect
+
+    def getWindowProperty(self, name, prop):
+        return self.visible
 
     def imshow(self, name, frame):
         self.shown.append((name, frame.copy()))
@@ -827,6 +833,16 @@ def test_resizable_window_f11_toggle_and_q_passthrough():
     window.close()
     window.close()
     assert len(gui.destroyed) == 1
+
+
+def test_window_manager_close_is_distinct_from_generic_display_failure():
+    gui = FakeHighGui((-1,))
+    window = DisplayWindow(960, 720, cv_module=gui)
+    gui.visible = 0.0
+    with pytest.raises(DisplayWindowClosed, match="window was closed"):
+        window.show_and_poll(np.zeros((480, 640, 3), np.uint8))
+    assert gui.shown == []
+    window.close()
 
 
 def test_highgui_operations_reject_a_different_thread():

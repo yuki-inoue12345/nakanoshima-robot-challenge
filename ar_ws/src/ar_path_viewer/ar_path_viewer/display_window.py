@@ -23,6 +23,10 @@ _JAPANESE_FONT_CANDIDATES = (
 )
 
 
+class DisplayWindowClosed(RuntimeError):
+    """The operator closed the HighGUI window using the window manager."""
+
+
 def is_fullscreen_key(key_code: int) -> bool:
     if key_code is None or key_code < 0:
         return False
@@ -452,6 +456,17 @@ class DisplayWindow:
 
     def show_and_poll(self, frame: np.ndarray) -> int:
         self._require_owner_thread()
+        get_window_property = getattr(self.cv, "getWindowProperty", None)
+        visible_property = getattr(self.cv, "WND_PROP_VISIBLE", None)
+        if get_window_property is not None and visible_property is not None:
+            try:
+                visible = float(get_window_property(
+                    WINDOW_NAME, visible_property
+                ))
+            except (AttributeError, RuntimeError, cv2.error):
+                visible = 1.0
+            if visible < 1.0:
+                raise DisplayWindowClosed("AR Path Viewer window was closed")
         if self._normal_resize_attempts > 0:
             try:
                 self.cv.resizeWindow(WINDOW_NAME, *self.normal_size)

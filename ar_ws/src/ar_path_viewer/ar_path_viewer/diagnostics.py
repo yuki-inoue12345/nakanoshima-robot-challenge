@@ -488,6 +488,12 @@ class DiagnosticReporter:
                 f"{1000.0 * float(getattr(recording_writer_metrics, 'max_encode_duration_sec', 0.0)):.1f}"
                 " recording_error="
                 f"{getattr(recording_writer_metrics, 'error_reason', '') or 'none'}"
+                " recording_backend="
+                f"{getattr(recording_writer_metrics, 'backend_name', 'unknown')}"
+                " recording_fsync_count="
+                f"{getattr(recording_writer_metrics, 'fsync_count', 0)}"
+                " recording_fsync_max_ms="
+                f"{1000.0 * float(getattr(recording_writer_metrics, 'max_fsync_duration_sec', 0.0)):.1f}"
             )
         self._emit(
             level,

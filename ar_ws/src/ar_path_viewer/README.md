@@ -418,9 +418,17 @@ ROS/Nav2設定を変更せず、設定で有効になっていないレイヤー
 通常設定とC920設定は全レイヤー既定OFF、
 `config/perception_costmap_review_overlay.yaml`だけが明示的にONです。
 
-MP4はOpenCVの固定fps形式で個別frame timestampを持たないため、Viewer callbackが遅れた
-場合は最後に実際に描画したframeで欠けた設定fps slotを補います。これにより録画の再生時間
-が実セッションより短くなることを防ぎます。補間画像や架空経路は生成しません。
+MP4はFFmpegのMPEG-4 Part 2（`mp4v`）fragmented MP4で、個別frame timestampを
+持たない固定fps形式です。約1秒ごとに初期`moov`から独立して再生できる`moof/mdat`を
+確定するため、SIGKILLや突然の電源断でも最後に確定・永続化されたfragmentまでを、原則
+1本のMP4のまま再生できます。終了後の変換・結合を前提にしません。約2秒ごとの`fsync`
+はOS page cacheへ残る時間を制限しますが、実ストレージの揮発性cacheまでは保証できず、
+電源断直前の数秒は失われ得ます。実機NUCでは起動前に`ffmpeg`の存在確認が必要です。
+映像bitrateは、再生できた2026-11-28実機録画の約3 Mbpsに合わせ、640×480と20/30fpsを
+維持します。
+Viewer callbackが遅れた場合は最後に実際に描画したframeで欠けた設定fps slotを補います。
+これにより録画の再生時間が実セッションより短くなることを防ぎます。補間画像や架空経路は
+生成しません。
 `camera_timestamped`入力では設定fpsを`VIDIOC_S_PARM`で要求し、`VIDIOC_G_PARM`の
 実効値とSOE sequence間隔を別々に記録します。OpenCVの設定値だけで取得fpsを判定しません。
 V4L2取得・MJPEG decodeは専用の上限1フレームhandoffで継続し、ROS callbackが遅れた
@@ -718,7 +726,7 @@ diff -u -- "$BACKUP" "$NUC_CONFIG" || true
 
 実機TFにはカメラframeを追加せず、初期版はViewer内部のmount値を使います。
 
-画面表示中は`F11`で全画面を切り替え、`q`、`Q`、`F10`で終了できます。OpenCVのWin32、GTK、Qtで異なるF10/F11コードを扱い、終了要求とC920/MP4/Windowの解放は一度だけ実行します。Ctrl+Cも引き続き`rclpy.try_shutdown()`で正常終了します。
+画面表示中は`F11`で全画面を切り替え、`q`、`Q`、`F10`で終了できます。OpenCVのWin32、GTK、Qtで異なるF10/F11コードを扱い、終了要求とC920/MP4/Windowの解放は一度だけ実行します。Ctrl+Cに加えSIGTERM/SIGHUPも、signal handler内では終了要求だけを設定し、録画のflush/releaseはmain threadの通常終了経路で一度だけ実行します。SIGKILLや電源断時はこの終了経路に依存せず、確定済みMP4 fragmentを利用します。
 
 開発PCの自動テストでは状態遷移、録画フレームの緑線有無、キーコード、リソース解放を確認しています。実機NUCでのAMCL共分散分布、実際の発行間隔、TF遅延、C920とMP4 codec、各HighGUI backendの物理キー入力は未確認であり、走行なしのログ取得後に閾値を調整してください。
 
