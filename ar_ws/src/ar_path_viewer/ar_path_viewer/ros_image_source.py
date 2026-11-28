@@ -116,13 +116,13 @@ class RosLatestImageSource:
                     self._rejected_total += 1
             return
         try:
-            copy_started = time.perf_counter() if self._metrics_enabled else 0.0
-            image = np.frombuffer(msg.data, dtype=np.uint8).reshape(
-                self._height, self._width, 3).copy()
-            copy_duration = (
-                time.perf_counter() - copy_started
-                if self._metrics_enabled else 0.0
-            )
+            # Keep the Python message's private data object alive in the
+            # latest-only slot.  Copying 640x480 BGR pixels here lengthened
+            # the DDS callback which must compete with Viewer rendering for
+            # the GIL.  The sole consumer makes the ownership copy in read().
+            # Timestamp and buffer are still installed under the same lock.
+            image_buffer = msg.data
+            copy_duration = 0.0
             stamp = (float(msg.header.stamp.sec) +
                      1e-9 * float(msg.header.stamp.nanosec))
             recv_mono = time.monotonic()
@@ -162,7 +162,7 @@ class RosLatestImageSource:
             if self._metrics_enabled:
                 self._accepted_total += 1
             self._latest = (
-                image, mono_stamp, kind, age if verified else None,
+                image_buffer, mono_stamp, kind, age if verified else None,
                 source_interval, callback_duration, copy_duration,
             )
             self._received_at = time.monotonic()
@@ -186,14 +186,11 @@ class RosLatestImageSource:
                     time.monotonic() - self._received_at > self._max_age_sec):
                 return None
             self._consumed = self._generation
-            (frame, stamp, kind, transport_age, source_interval,
+            (image_buffer, stamp, kind, transport_age, source_interval,
              callback_duration, callback_copy_duration) = self._latest
-            # _on_image already made the one required ownership copy from the
-            # ROS message buffer.  Transfer that private ndarray to the sole
-            # consumer instead of copying another 640x480 BGR frame.  Clearing
-            # the slot under the same lock means the callback can publish a
-            # new image concurrently without sharing mutable pixels, while
-            # image/SOE timestamp/metrics remain one atomic snapshot.
+            # Transfer the exact buffer/timestamp tuple out of the slot.  A
+            # later callback can replace the slot but cannot mutate this
+            # Python message data object retained by the local reference.
             self._latest = None
             self.frame_timestamp_monotonic = stamp
             self.frame_timestamp_kind = kind
@@ -203,9 +200,14 @@ class RosLatestImageSource:
             rejected_total = self._rejected_total
             overwritten_total = self._overwritten_total
             consumed_total = self._consumed
-        output = frame
+        copy_started = time.perf_counter() if self._metrics_enabled else 0.0
+        # Rendering and recording receive one writable, privately-owned
+        # ndarray.  Never expose middleware-owned storage to OpenCV.
+        output = np.frombuffer(image_buffer, dtype=np.uint8).reshape(
+            self._height, self._width, 3
+        ).copy()
         if self._metrics_enabled:
-            consumer_copy_duration = 0.0
+            consumer_copy_duration = time.perf_counter() - copy_started
             self.last_read_metrics = RosImageReadMetrics(
                 frame_timestamp_monotonic_sec=stamp,
                 transport_age_sec=transport_age,

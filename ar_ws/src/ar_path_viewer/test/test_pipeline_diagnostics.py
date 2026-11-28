@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import threading
 
 import numpy as np
+import pytest
 from sensor_msgs.msg import Image
 
 from ar_path_viewer.pipeline_metrics import StageMetrics
@@ -65,7 +66,8 @@ def test_ros_latest_metrics_preserve_latest_pixels_and_matching_timestamp():
     assert metrics.sequence == 2
     assert abs(metrics.transport_age_sec - 0.02) < 1e-6
     assert abs(metrics.source_interval_sec - 0.02) < 1e-6
-    assert metrics.consumer_copy_duration_sec == 0.0
+    assert metrics.callback_copy_duration_sec == 0.0
+    assert metrics.consumer_copy_duration_sec >= 0.0
 
 
 def test_ros_latest_transfers_owned_pixels_without_reusing_or_mixing_stamp():
@@ -78,8 +80,8 @@ def test_ros_latest_transfers_owned_pixels_without_reusing_or_mixing_stamp():
     assert np.all(first == 31)
     assert source.read() is None
 
-    # Mutating the consumed frame is safe: the callback creates a separate
-    # owner copy for the next ROS message, and its SOE time stays paired.
+    # Mutating the consumed private copy is safe: the next ROS message keeps
+    # its own buffer in the latest slot, and its SOE time stays paired.
     first[:] = 255
     node.callback(_image(72, 99.98))
     second = source.read()
@@ -126,6 +128,48 @@ def test_ros_latest_consumer_pixels_stay_owned_while_producer_overwrites():
     assert latest_stamp > held_stamp
     assert source.last_read_metrics.sequence == 201
     assert source.last_read_metrics.overwritten_total == 199
+
+
+def test_ros_latest_defers_pixel_copy_out_of_camera_callback():
+    """DDS callback retains a buffer; the consumer receives an owned copy."""
+    node = _Node()
+    source = RosLatestImageSource(node, '/camera', 3, 2)
+    message = _image(41, 99.98)
+
+    node.callback(message)
+    output = source.read()
+
+    assert source.last_read_metrics.callback_copy_duration_sec == 0.0
+    assert output.flags.owndata
+    output[:] = 99
+    assert bytes(message.data) == bytes(_image(41, 99.98).data)
+
+
+def test_ros_latest_30hz_load_stays_bounded_and_keeps_timestamp_pairing():
+    """A slower consumer drops old frames instead of building a backlog."""
+    node = _Node()
+    source = RosLatestImageSource(node, '/camera', 3, 2)
+    reads = 0
+
+    # Thirty seconds of synthetic 30 Hz input, consumed at 10 Hz.  Updating
+    # the fake ROS clock keeps each SOE stamp independently fresh.
+    for index in range(900):
+        stamp = 100.0 + index / 30.0
+        node.clock.seconds = stamp + 0.01
+        node.callback(_image(index % 256, stamp))
+        if index % 3 == 2:
+            output = source.read()
+            metrics = source.last_read_metrics
+            reads += 1
+            assert np.all(output == index % 256)
+            assert metrics.sequence == index + 1
+            assert metrics.transport_age_sec == pytest.approx(0.01, abs=1e-6)
+
+    assert reads == 300
+    assert source.last_read_metrics.received_total == 900
+    assert source.last_read_metrics.consumed_total == 900
+    assert source.last_read_metrics.overwritten_total == 600
+    assert source.read() is None
 
 
 def test_ros_latest_rejects_unverified_timestamp_for_ar_but_keeps_preview():
