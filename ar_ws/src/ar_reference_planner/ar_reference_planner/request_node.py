@@ -54,7 +54,7 @@ class ReferencePathRequestNode(Node):
         self.declare_parameter(
             'follower_state_topic', '/waypoint_follower/reference_state')
         self.declare_parameter('refresh_period_sec', 3.0)
-        self.declare_parameter('result_timeout_sec', 3.0)
+        self.declare_parameter('result_timeout_sec', 4.0)
         self.declare_parameter('validity_sec', 6.5)
         self.declare_parameter('max_result_stamp_age_sec', 3.0)
         self.declare_parameter('max_follower_state_age_sec', 2.5)
@@ -219,6 +219,7 @@ class ReferencePathRequestNode(Node):
         self._request_started = None
         self._goal_handle = None
         self._cancel_requested_generation = None
+        self._request_timed_out = False
         self._active_state_identity = None
         self._active_state_snapshot = None
         self._follower_state = None
@@ -331,19 +332,42 @@ class ReferencePathRequestNode(Node):
 
     def _cancel_outdated_request(self) -> None:
         """Cancel but retain ownership until the sole outstanding request resolves."""
-        if self._active_generation is None or self._goal_handle is None:
-            return
         if self._active_state_identity == self._state_identity:
             return
-        if self._cancel_requested_generation == self._active_generation:
-            return
+        self._cancel_active_request('outdated_reference_cancel_failed')
+
+    def _cancel_active_request(self, failure_reason: str) -> bool:
+        """
+        Request cancellation once while retaining action ownership.
+
+        The result callback is the only place which releases an accepted goal.
+        Dropping ``_active_generation`` at the timeout boundary used to allow a
+        replacement request while Nav2 was still processing the old goal.  It
+        also made a later goal response impossible to cancel.
+        """
+        generation = self._active_generation
+        if generation is None or self._goal_handle is None:
+            return False
+        if self._cancel_requested_generation == generation:
+            return True
         try:
             self._goal_handle.cancel_goal_async()
-            self._cancel_requested_generation = self._active_generation
-        except Exception as error:  # noqa: BLE001 - timeout remains the fallback
-            self.get_logger().warning(
-                f'outdated_reference_cancel_failed error={error}'
-            )
+            self._cancel_requested_generation = generation
+            return True
+        except Exception as error:  # noqa: BLE001 - remain fail-closed
+            self.get_logger().warning(f'{failure_reason} error={error}')
+            return False
+
+    def _handle_request_timeout(self, now: float) -> None:
+        """Cancel a timed-out goal without orphaning it or starting another."""
+        generation = self._active_generation
+        if generation is None or self._request_timed_out:
+            return
+        if now - self._request_started <= self._result_timeout:
+            return
+        self._request_timed_out = True
+        self._cancel_active_request('timed_out_reference_cancel_failed')
+        self._invalidate(f'planning_timeout generation={generation}')
 
     def _tick(self) -> None:
         now = monotonic()
@@ -359,21 +383,7 @@ class ReferencePathRequestNode(Node):
             if state_error:
                 self._make_state_unavailable(state_error)
         if self._active_generation is not None:
-            if now - self._request_started > self._result_timeout:
-                generation = self._active_generation
-                outdated = self._active_state_identity != self._state_identity
-                if (self._goal_handle is not None
-                        and self._cancel_requested_generation != generation):
-                    try:
-                        self._goal_handle.cancel_goal_async()
-                        self._cancel_requested_generation = generation
-                    except Exception as error:  # noqa: BLE001
-                        self.get_logger().warning(
-                            f'timed_out_reference_cancel_failed error={error}'
-                        )
-                self._active_generation = None
-                self._invalidate(f'planning_timeout generation={generation}')
-                self._finish_cycle(now, immediate=outdated)
+            self._handle_request_timeout(now)
             return
         if (
             self._available and self._last_success_at is not None
@@ -402,17 +412,7 @@ class ReferencePathRequestNode(Node):
 
     def _cancel_environment_request(self) -> None:
         """Cancel a result that can no longer be tied to the selected map."""
-        if self._active_generation is None or self._goal_handle is None:
-            return
-        if self._cancel_requested_generation == self._active_generation:
-            return
-        try:
-            self._goal_handle.cancel_goal_async()
-            self._cancel_requested_generation = self._active_generation
-        except Exception as error:  # noqa: BLE001 - timeout remains fallback
-            self.get_logger().warning(
-                f'environment_reference_cancel_failed error={error}'
-            )
+        self._cancel_active_request('environment_reference_cancel_failed')
 
     def _query_keepout_states(self, now: float) -> None:
         """Poll shared Keepout servers without changing their lifecycle."""
@@ -560,6 +560,7 @@ class ReferencePathRequestNode(Node):
         self._request_started = now
         self._goal_handle = None
         self._cancel_requested_generation = None
+        self._request_timed_out = False
         self.get_logger().info(
             'reference_plan_request '
             f'generation={generation} planner={self._planner_id} '
@@ -596,7 +597,11 @@ class ReferencePathRequestNode(Node):
         result_future.add_done_callback(
             lambda completed, expected=generation: self._result(completed, expected)
         )
-        if self._active_state_identity != self._state_identity:
+        if self._request_timed_out:
+            # The timeout may have happened before the server acknowledged the
+            # goal.  Cancel it as soon as the handle becomes available.
+            self._cancel_active_request('timed_out_reference_cancel_failed')
+        elif self._active_state_identity != self._state_identity:
             self._cancel_outdated_request()
 
     def _result(self, future, generation: int) -> None:
@@ -604,6 +609,7 @@ class ReferencePathRequestNode(Node):
             return
         request_identity = self._active_state_identity
         request_state = getattr(self, '_active_state_snapshot', None)
+        request_timed_out = getattr(self, '_request_timed_out', False)
         self._active_generation = None
         elapsed = monotonic() - self._request_started
         try:
@@ -611,6 +617,14 @@ class ReferencePathRequestNode(Node):
             result = wrapped.result
         except Exception as exc:  # noqa: BLE001 - ROS transport exception
             self._invalidate(f'result_transport_error generation={generation} error={exc}')
+            self._finish_cycle(
+                monotonic(), immediate=request_identity != self._state_identity
+            )
+            return
+        if request_timed_out:
+            self._invalidate(
+                f'timed_out_result_rejected generation={generation}'
+            )
             self._finish_cycle(
                 monotonic(), immediate=request_identity != self._state_identity
             )
@@ -778,6 +792,7 @@ class ReferencePathRequestNode(Node):
     def _finish_cycle(self, now: float, *, immediate: bool = False) -> None:
         self._goal_handle = None
         self._cancel_requested_generation = None
+        self._request_timed_out = False
         self._active_state_identity = None
         self._active_state_snapshot = None
         if immediate:

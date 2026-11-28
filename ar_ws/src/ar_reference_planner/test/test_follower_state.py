@@ -165,6 +165,192 @@ def test_outdated_request_is_canceled_once_while_ownership_is_retained():
     assert node._active_generation == 4
 
 
+def test_timed_out_request_is_canceled_once_without_losing_ownership():
+    """A slow planner goal must not become an untracked orphan action."""
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 4
+    node._request_started = 10.0
+    node._result_timeout = 3.0
+    node._request_timed_out = False
+    node._cancel_requested_generation = None
+    calls = []
+    handle = SimpleNamespace(cancel_goal_async=lambda: calls.append('cancel'))
+    node._goal_handle = handle
+    reasons = []
+    node._invalidate = reasons.append
+
+    node._handle_request_timeout(13.1)
+    node._handle_request_timeout(20.0)
+
+    assert calls == ['cancel']
+    assert reasons == ['planning_timeout generation=4']
+    assert node._active_generation == 4
+    assert node._goal_handle is handle
+    assert node._request_timed_out
+
+
+def test_tick_never_replaces_a_timed_out_goal_before_terminal_result():
+    """The timer must not pile a new plan action on a canceling old action."""
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 4
+    node._request_started = monotonic() - 10.0
+    node._result_timeout = 3.0
+    node._request_timed_out = False
+    node._cancel_requested_generation = None
+    node._goal_handle = SimpleNamespace(cancel_goal_async=lambda: None)
+    node._active_state_identity = ('route', 1, 2)
+    node._state_identity = ('route', 1, 2)
+    node._keepout_gate = SimpleNamespace(ready=True)
+    node._follower_state = None
+    node._query_planner_state = lambda _now: None
+    node._query_keepout_states = lambda _now: None
+    node._invalidate = lambda _reason: None
+    sends = []
+    node._send_request = lambda _now: sends.append('sent')
+
+    node._tick()
+    node._tick()
+
+    assert sends == []
+    assert node._active_generation == 4
+    assert node._request_timed_out
+
+
+def test_timeout_before_goal_ack_cancels_when_handle_arrives():
+    """A late goal acknowledgement must still be canceled and tracked."""
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 4
+    node._request_timed_out = True
+    node._cancel_requested_generation = None
+    node._active_state_identity = ('route', 1, 2)
+    node._state_identity = ('route', 1, 2)
+    calls = []
+
+    class ResultFuture:
+        def add_done_callback(self, callback):
+            calls.append(('result_callback', callback))
+
+    handle = SimpleNamespace(
+        accepted=True,
+        cancel_goal_async=lambda: calls.append(('cancel', 4)),
+        get_result_async=lambda: ResultFuture(),
+    )
+    future = SimpleNamespace(result=lambda: handle)
+
+    node._goal_response(future, 4)
+
+    assert calls[0][0] == 'result_callback'
+    assert calls[1] == ('cancel', 4)
+    assert node._active_generation == 4
+    assert node._goal_handle is handle
+
+
+def test_timed_out_result_is_never_published_as_current():
+    """Even a late success cannot revive a request invalidated by timeout."""
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 4
+    node._active_state_identity = ('route', 1, 2)
+    node._state_identity = ('route', 1, 2)
+    node._active_state_snapshot = object()
+    node._request_timed_out = True
+    node._follower_state = None
+    node._request_started = monotonic()
+    events = []
+    node._invalidate = lambda reason: events.append(('invalidate', reason))
+    node._finish_cycle = lambda _now, immediate=False: events.append(
+        ('finish', immediate))
+    future = SimpleNamespace(result=lambda: SimpleNamespace(result=object()))
+
+    node._result(future, 4)
+
+    assert events == [
+        ('invalidate', 'timed_out_result_rejected generation=4'),
+        ('finish', False),
+    ]
+
+
+def test_reference_planning_can_resume_only_after_timed_out_goal_terminates():
+    """A terminal cancel result releases the gate for a later valid cycle."""
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 4
+    node._active_state_identity = ('route', 1, 2)
+    node._state_identity = ('route', 1, 2)
+    node._active_state_snapshot = object()
+    node._request_timed_out = True
+    node._follower_state = object()
+    node._request_started = monotonic()
+    node._refresh_period = 0.1
+    node._one_shot_finished = False
+    node._goal_handle = object()
+    node._cancel_requested_generation = 4
+    node._invalidate = lambda _reason: None
+    future = SimpleNamespace(result=lambda: SimpleNamespace(result=object()))
+
+    node._result(future, 4)
+
+    assert node._active_generation is None
+    assert node._goal_handle is None
+    assert node._cancel_requested_generation is None
+    assert not node._request_timed_out
+
+    sends = []
+    node._next_request_at = 0.0
+    node._horizon = object()
+    node._planner_active = True
+    node._available = False
+    node._last_success_at = None
+    node._validity = 6.5
+    node._stale_cleared = False
+    node._keepout_gate = SimpleNamespace(ready=True)
+    node._query_planner_state = lambda _now: None
+    node._query_keepout_states = lambda _now: None
+    node._state_error = lambda _state: ''
+    node._action = SimpleNamespace(server_is_ready=lambda: True)
+    node._send_request = lambda _now: sends.append('sent')
+
+    node._tick()
+
+    assert sends == ['sent']
+
+
+def test_stop_after_timeout_never_restarts_reference_planning():
+    """Follower STOPPED keeps the planner idle after cancel completion."""
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 4
+    node._active_state_identity = ('route', 1, 2)
+    node._state_identity = None
+    node._active_state_snapshot = object()
+    node._request_timed_out = True
+    node._follower_state = None
+    node._request_started = monotonic()
+    node._refresh_period = 0.1
+    node._one_shot_finished = False
+    node._goal_handle = object()
+    node._cancel_requested_generation = 4
+    node._invalidate = lambda _reason: None
+    future = SimpleNamespace(result=lambda: SimpleNamespace(result=object()))
+
+    node._result(future, 4)
+
+    sends = []
+    node._next_request_at = 0.0
+    node._horizon = None
+    node._planner_active = True
+    node._available = False
+    node._last_success_at = None
+    node._validity = 6.5
+    node._stale_cleared = False
+    node._keepout_gate = SimpleNamespace(ready=True)
+    node._query_planner_state = lambda _now: None
+    node._query_keepout_states = lambda _now: None
+    node._action = SimpleNamespace(server_is_ready=lambda: True)
+    node._send_request = lambda _now: sends.append('sent')
+
+    node._tick()
+
+    assert sends == []
+
+
 def test_atomic_reference_message_binds_path_to_follower_identity(tmp_path):
     route = load_route(str(route_file(tmp_path)))
     snapshot = FollowerSnapshot.from_message(state_for(route, index=2, generation=9))

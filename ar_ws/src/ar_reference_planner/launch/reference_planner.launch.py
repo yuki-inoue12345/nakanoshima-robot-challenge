@@ -223,7 +223,10 @@ def generate_launch_description():
         DeclareLaunchArgument('minimum_length_m', default_value='8.0'),
         DeclareLaunchArgument('maximum_length_m', default_value='15.0'),
         DeclareLaunchArgument('refresh_period_sec', default_value='3.0'),
-        DeclareLaunchArgument('result_timeout_sec', default_value='3.0'),
+        # 2026-11-28 field plans reached 2.85 s p95 and 3.08 s max.  Four
+        # seconds avoids canceling healthy work at the old 3.0 s boundary;
+        # request_node still fails closed and cancels beyond this limit.
+        DeclareLaunchArgument('result_timeout_sec', default_value='4.0'),
         DeclareLaunchArgument('validity_sec', default_value='6.5'),
         DeclareLaunchArgument('max_follower_state_age_sec', default_value='2.5'),
         OpaqueFunction(function=_configure_selected_map),

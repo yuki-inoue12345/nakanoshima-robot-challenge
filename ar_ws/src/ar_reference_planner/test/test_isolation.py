@@ -36,6 +36,24 @@ def test_request_node_uses_only_compute_path_action():
     assert 'keepout_not_ready' in source
 
 
+def test_reference_request_timeout_covers_measured_field_latency():
+    """
+    Keep the launch and node defaults above the 2026-11-28 3.08 s max.
+
+    This is a configuration regression guard, not a relaxation of the
+    request lifecycle: the request node still cancels and waits for a
+    terminal action result after this finite deadline.
+    """
+    launch = (PACKAGE / 'launch' / 'reference_planner.launch.py').read_text()
+    source = (PACKAGE / 'ar_reference_planner' / 'request_node.py').read_text()
+
+    assert (
+        "DeclareLaunchArgument('result_timeout_sec', default_value='4.0')"
+        in launch
+    )
+    assert "self.declare_parameter('result_timeout_sec', 4.0)" in source
+
+
 def test_production_topics_are_absolute_for_shared_inputs():
     """Use root shared sensor topics even below the reference namespace."""
     config = (PACKAGE / 'config' / 'reference_planner.yaml').read_text()
