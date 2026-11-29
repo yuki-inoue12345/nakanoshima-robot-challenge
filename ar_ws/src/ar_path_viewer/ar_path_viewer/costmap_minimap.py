@@ -139,7 +139,7 @@ def select_minimap_class_indices(
     ))
 
 
-def draw_costmap_minimap(
+def _draw_costmap_minimap_forward_legacy(
     frame: np.ndarray,
     minimap: CostmapMinimap | None,
     *,
@@ -284,6 +284,147 @@ def _draw_costmap_legend(
             0.24, color, 1, cv2.LINE_AA,
         )
         x += {"UNK": 38, "HIGH": 44, "LETHAL": 54}[label]
+
+
+# 360-degree replacement.  Kept below the legacy implementation so the public
+# API and panel geometry remain unchanged while the proven raster algorithm
+# from the reviewed UI bundle is reused.
+_MINIMAP_NO_DATA = (12, 12, 12)
+_MINIMAP_LOW = (17, 17, 17)
+_MINIMAP_UNKNOWN = (90, 80, 65)
+_MINIMAP_HIGH = (20, 190, 230)
+_MINIMAP_LETHAL = (205, 45, 235)
+_MINIMAP_PALETTE = np.asarray(
+    (_MINIMAP_NO_DATA, _MINIMAP_LOW, _MINIMAP_UNKNOWN,
+     _MINIMAP_HIGH, _MINIMAP_LETHAL), dtype=np.uint8,
+)
+
+
+def _cost_raster_360(points, costs, side, scale, center, high, lethal):
+    """Rasterize all synchronized cells with deterministic class priority."""
+    points = np.asarray(points, dtype=np.float64)
+    costs = np.asarray(costs, dtype=np.int16)
+    if points.ndim != 2 or points.shape[1] != 3 or costs.shape != (len(points),):
+        return None
+    x, y = points[:, 0], points[:, 1]
+    extent = side / (2.0 * scale)
+    valid = (
+        np.isfinite(x) & np.isfinite(y)
+        & (np.abs(x) <= extent) & (np.abs(y) <= extent)
+        & (costs >= -1) & (costs <= 100)
+    )
+    x, y, costs = x[valid], y[valid], costs[valid]
+    pixel_x = np.rint(center - y * scale).astype(np.int32)
+    pixel_y = np.rint(center - x * scale).astype(np.int32)
+    inside = (
+        (pixel_x >= 0) & (pixel_x < side)
+        & (pixel_y >= 0) & (pixel_y < side)
+    )
+    pixel_x, pixel_y, costs = pixel_x[inside], pixel_y[inside], costs[inside]
+    classes = np.ones(len(costs), dtype=np.uint8)
+    classes[costs < 0] = 2
+    classes[costs >= high] = 3
+    classes[costs >= lethal] = 4
+    raster = np.zeros(side * side, dtype=np.uint8)
+    np.maximum.at(raster, pixel_y * side + pixel_x, classes)
+    return raster.reshape(side, side)
+
+
+def _path_runs_360(path, center, scale):
+    if path is None:
+        return ()
+    points = np.asarray(path, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3 or len(points) == 0:
+        return ()
+    finite = np.isfinite(points[:, :2]).all(axis=1)
+    boundaries = np.flatnonzero(np.diff(np.r_[False, finite, False]))
+    runs = []
+    for start, end in zip(boundaries[::2], boundaries[1::2]):
+        xy = np.clip(points[start:end, :2], -10000.0, 10000.0)
+        runs.append(np.rint(np.column_stack((
+            center - xy[:, 1] * scale,
+            center - xy[:, 0] * scale,
+        ))).astype(np.int32))
+    return tuple(runs)
+
+
+def draw_costmap_minimap(
+    frame: np.ndarray,
+    minimap: CostmapMinimap | None,
+    *,
+    size_px: int = 142,
+    range_m: float = 3.0,
+    robot_half_length_m: float = 0.30,
+    robot_half_width_m: float = 0.29,
+) -> None:
+    """Draw a robot-centred +/- range 360 view, forward up.
+
+    Empty raster gaps bracketed by lethal centres receive only a display
+    stroke.  The source Costmap arrays and all alert calculations are left
+    untouched.
+    """
+    if minimap is None:
+        return
+    if size_px < 80 or not math.isfinite(range_m) or range_m <= 0.0:
+        raise ValueError("invalid costmap minimap geometry")
+    height, width = frame.shape[:2]
+    left = max(8, width - size_px - 10)
+    top = min(max(132, int(round(height * 0.29))), height - size_px - 10)
+    if left + size_px >= width or top < 0 or top + size_px + 20 >= height:
+        return
+    right, bottom = left + size_px, top + size_px
+    panel = frame[top:bottom + 1, left:right + 1]
+    panel[:] = _MINIMAP_NO_DATA
+    cv2.rectangle(panel, (0, 0), (size_px, size_px), (160, 160, 160), 1)
+    cv2.putText(panel, "ROBOT VIEW", (7, 14), cv2.FONT_HERSHEY_SIMPLEX,
+                0.34, (210, 210, 210), 1, cv2.LINE_AA)
+    extent_label = f"+/-{range_m:g}m"
+    text_width = cv2.getTextSize(
+        extent_label, cv2.FONT_HERSHEY_SIMPLEX, 0.28, 1
+    )[0][0]
+    cv2.putText(panel, extent_label, (size_px - text_width - 6, 14),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.28, (185, 185, 185), 1,
+                cv2.LINE_AA)
+    side = size_px - 24
+    offset_x, offset_y = (size_px + 1 - side) // 2, 19
+    roi = panel[offset_y:offset_y + side, offset_x:offset_x + side]
+    center = (side - 1) / 2.0
+    scale = (side - 1) / (2.0 * range_m)
+    raster = _cost_raster_360(
+        minimap.points_in_base, minimap.costs, side, scale, center,
+        minimap.high_cost_min, minimap.lethal_cost_min,
+    )
+    if raster is None or not np.any(raster):
+        cv2.putText(panel, "NO COSTMAP DATA", (7, size_px // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.30, (0, 180, 255), 1,
+                    cv2.LINE_AA)
+    else:
+        roi[:] = _MINIMAP_PALETTE[raster]
+        lethal_pixels = raster == 4
+        gap = np.zeros_like(lethal_pixels)
+        gap[:, 1:-1] |= lethal_pixels[:, :-2] & lethal_pixels[:, 2:]
+        gap[1:-1, :] |= lethal_pixels[:-2, :] & lethal_pixels[2:, :]
+        roi[gap & (raster == 0)] = _MINIMAP_LETHAL
+        for run in _path_runs_360(minimap.path_points_base, center, scale):
+            if len(run) >= 2:
+                cv2.polylines(roi, [run], False, (0, 255, 0), 2, cv2.LINE_AA)
+        for run in _path_runs_360(
+            minimap.reference_points_base, center, scale
+        ):
+            for x, y in run[::5]:
+                if 0 <= x < side and 0 <= y < side:
+                    cv2.circle(roi, (int(x), int(y)), 1,
+                               (255, 255, 0), -1, cv2.LINE_AA)
+        robot_x = robot_y = int(round(center))
+        half_l = max(2, int(round(robot_half_length_m * scale)))
+        half_w = max(2, int(round(robot_half_width_m * scale)))
+        cv2.rectangle(roi, (robot_x - half_w, robot_y - half_l),
+                      (robot_x + half_w, robot_y + half_l),
+                      (230, 230, 230), 1)
+        cv2.arrowedLine(roi, (robot_x, robot_y + half_l - 1),
+                        (robot_x, max(0, robot_y - half_l - 5)),
+                        (230, 230, 230), 1, cv2.LINE_AA, tipLength=0.35)
+    _draw_costmap_legend(frame, left, bottom, size_px)
 
 
 def draw_costmap_minimap_status(

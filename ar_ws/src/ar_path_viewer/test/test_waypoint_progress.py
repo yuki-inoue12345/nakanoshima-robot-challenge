@@ -124,6 +124,19 @@ def test_person_search_and_resume_expose_truthful_hold_status():
     assert gate.authorizes_plan(100.3, 10)
 
 
+def test_hold_keeps_identity_for_text_without_authorizing_path():
+    gate = WaypointProgressGate()
+    assert not gate.update(
+        follower_state(activity=6, allowed=False, index=4, number=14),
+        100.0, path_generation=8,
+    )
+    view = gate.last_verified_view
+    assert view.next_index == 4
+    assert view.next_number == 14
+    assert gate.current_view is None
+    assert not gate.authorizes_plan(100.1, 9)
+
+
 def test_transition_uses_plain_language_without_claiming_motion():
     gate = WaypointProgressGate()
     assert not gate.update(

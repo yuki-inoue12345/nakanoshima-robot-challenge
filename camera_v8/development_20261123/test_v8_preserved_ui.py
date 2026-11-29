@@ -67,6 +67,16 @@ class V8UISafetyTests(unittest.TestCase):
         self.assertNotIn('VideoCapture(', src)
         self.assertNotIn('VideoWriter(', src)
 
+    def test_actual_worker_state_is_published_for_ar_ui_only(self):
+        src = (HERE / 'daikoudai_v8.py').read_text(encoding='utf-8')
+        ast.parse(src)
+        self.assertIn('"/koko/person_search/active"', src)
+        self.assertIn('self.publish_search_active(True)', src)
+        self.assertIn('self.publish_search_active(False)', src)
+        start = src.index('self.publish_search_active(True)')
+        admission = src.rindex('pause_for_search()', 0, start)
+        self.assertLess(admission, start)
+
 
 if __name__ == '__main__':
     unittest.main()

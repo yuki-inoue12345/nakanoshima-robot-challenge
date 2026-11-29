@@ -18,6 +18,14 @@ from .costmap_minimap import (
 from .display_window import draw_localized_label
 from .localization_monitor import LocalizationWarning
 from .offscreen_guidance import OffscreenGuidance
+from .operator_ui import (
+    MissionDisplay,
+    OperatorUiRenderer,
+    StopDisplay,
+)
+
+
+_OPERATOR_UI = OperatorUiRenderer()
 
 
 VALID_STATES = {
@@ -86,6 +94,7 @@ def draw_costmap_explanation(
 def draw_costmap_alert(
     frame: np.ndarray,
     alert: CostmapAlert | None,
+    display_status: str = "LIVE",
 ) -> None:
     """Draw prominent, evidence-bound Nav2 Costmap information."""
     if alert is None:
@@ -158,6 +167,26 @@ def draw_costmap_alert(
         frame, evidence_label, (left + 14, top + 93), font,
         0.29, (230, 230, 230), 1, cv2.LINE_AA,
     )
+    if display_status in ("CLEARED", "UNCONFIRMED"):
+        status_label = (
+            "CLEARED - MINIMUM DISPLAY"
+            if display_status == "CLEARED"
+            else "CURRENT EVIDENCE UNAVAILABLE"
+        )
+        status_width = cv2.getTextSize(
+            status_label, font, 0.28, 1
+        )[0][0]
+        cv2.rectangle(
+            frame,
+            (left + width - status_width - 13, top + 78),
+            (left + width - 5, top + 97),
+            (25, 25, 25), -1,
+        )
+        cv2.putText(
+            frame, status_label,
+            (left + width - status_width - 9, top + 92),
+            font, 0.28, (190, 190, 190), 1, cv2.LINE_AA,
+        )
 
 
 def draw_costmap_alert_history(
@@ -620,11 +649,43 @@ def render_frame(
     observed_rotation_status: str = '',
     travel_distance_status: str = '',
     travel_distance_status_ja: str = '',
+    mission_display: MissionDisplay | None = None,
+    stop_display: StopDisplay | None = None,
+    operator_statuses: Iterable[str] = (),
+    person_search_active: bool = False,
+    operation_mode: str = "autonomous",
 ) -> np.ndarray:
     if state not in VALID_STATES:
         raise ValueError(f"unsupported viewer state: {state}")
+    if operation_mode not in ("autonomous", "manual_mapping"):
+        raise ValueError("unsupported operation mode")
     if not math.isfinite(path_alpha) or not 0.0 < path_alpha <= 1.0:
         raise ValueError("path_alpha must be finite and in (0, 1]")
+    if operation_mode == "manual_mapping":
+        # This is the last, renderer-level mode boundary.  Manual mapping is
+        # deliberately camera + recording + odometry-distance only.  Even if
+        # a stale autonomous callback or a future caller accidentally passes
+        # navigation UI data, none of it may reach the mapping image.
+        segments = ()
+        reference_segments = ()
+        guidance = None
+        observed_rotation_status = ""
+        waypoint_status = ""
+        final_waypoint_status = ""
+        navigation_status = ""
+        costmap_projection = None
+        costmap_sync_hold_age_sec = None
+        costmap_explanation = None
+        costmap_minimap = None
+        costmap_alert = None
+        costmap_alert_history = None
+        localization_warning = None
+        robot_view_enabled = False
+        robot_view_expanded = False
+        mission_display = None
+        stop_display = None
+        operator_statuses = ()
+        person_search_active = False
     hold_visible = costmap_sync_hold_age_sec is not None
     effective_costmap_alpha = (
         min(costmap_alpha * 0.46, 0.24)
@@ -692,7 +753,8 @@ def render_frame(
             ),
             guidance_color_bgr,
         )
-    if final_waypoint_status and state in ("ACTIVE", "PATH OUT OF VIEW"):
+    if (final_waypoint_status and mission_display is None
+            and state in ("ACTIVE", "PATH OUT OF VIEW")):
         _draw_bottom_badge(
             frame, final_waypoint_status, (230, 230, 230),
         )
@@ -817,17 +879,45 @@ def render_frame(
         )
     if debug_overlay:
         draw_costmap_explanation(frame, costmap_explanation)
-    draw_costmap_alert(frame, costmap_alert)
-    if costmap_alert is None:
-        draw_costmap_alert_history(frame, costmap_alert_history)
+    displayed_alert = costmap_alert
+    displayed_alert_status = "LIVE"
+    if displayed_alert is None and costmap_alert_history is not None:
+        minimum_sec = (
+            2.5 if costmap_alert_history.alert.kind in ("nearby", "lethal_path")
+            else 2.0
+        )
+        if costmap_alert_history.age_sec <= minimum_sec:
+            displayed_alert = costmap_alert_history.alert
+            displayed_alert_status = costmap_alert_history.current_status
+    draw_costmap_alert(frame, displayed_alert, displayed_alert_status)
+    # The independent recent-alert panel was intentionally retired.  The
+    # history gate remains available to diagnostics; it is never presented as
+    # a current alert.
     draw_localization_warning(frame, localization_warning)
     if robot_view_enabled:
-        if robot_view_expanded and costmap_minimap is not None:
+        if robot_view_expanded:
             draw_robot_view_panel(
                 frame, costmap_minimap, range_m=costmap_minimap_range_m,
                 status=costmap_minimap_status,
             )
         draw_robot_view_tab(frame, robot_view_expanded)
+    reserved = []
+    if displayed_alert is not None:
+        reserved.append((10, 104, min(475, frame.shape[1] - 10), 203))
+    if localization_warning is not None:
+        reserved.append((10, 207, min(410, frame.shape[1] - 10), 280))
+    if navigation_status == "ROUTE COMPLETE" or state.startswith("MAPPING"):
+        reserved.append((80, 160, 560, 320))
+    _OPERATOR_UI.draw_status(
+        frame,
+        operator_statuses,
+        reserved=tuple(reserved),
+        person_search=person_search_active,
+    )
+    if navigation_status != "ROUTE COMPLETE" and not state.startswith("MAPPING"):
+        _OPERATOR_UI.draw_mission(
+            frame, mission_display, stop_display, reserved=tuple(reserved)
+        )
     label_color = (0, 220, 0) if state == "ACTIVE" else (0, 180, 255)
     detail_lines = (
         textwrap.wrap(detail, width=68)[:2]

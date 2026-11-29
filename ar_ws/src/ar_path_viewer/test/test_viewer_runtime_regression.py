@@ -335,6 +335,35 @@ def capture_states(monkeypatch):
     return calls
 
 
+def test_manual_mapping_tick_skips_autonomous_sync_and_localization(monkeypatch):
+    rendered = []
+
+    def render(image, segments, state, *args, **kwargs):
+        rendered.append((state, list(segments), dict(kwargs)))
+        return image.copy()
+
+    class ForbiddenAutonomousWork:
+        def __getattr__(self, name):
+            raise AssertionError(f'autonomous work leaked into mapping: {name}')
+
+    monkeypatch.setattr(viewer_node, 'render_frame', render)
+    fake = make_viewer()
+    fake._operation_mode = 'manual_mapping'
+    fake._mapping_phase = 'ready'
+    fake._mapping_start_stamp = float('inf')
+    fake._mapping_finished = None
+    fake._perception_frame_delay = ForbiddenAutonomousWork()
+    fake._localization = ForbiddenAutonomousWork()
+
+    viewer_node.ArPathViewerNode._tick(fake)
+
+    state, segments, kwargs = rendered[-1]
+    assert state == 'MAPPING READY'
+    assert segments == []
+    assert kwargs['operation_mode'] == 'manual_mapping'
+    assert len(fake._writer.frames) == 1
+
+
 def test_start_before_path_then_adopt_and_update_route_while_recording(monkeypatch):
     states = capture_states(monkeypatch)
     fake = make_viewer()
@@ -616,7 +645,9 @@ def test_reference_path_obeys_localization_gate_and_does_not_create_orange_guida
         & (frame[:, :, 2] > 180)
     )
     assert np.count_nonzero(cyan) == 0
-    assert np.count_nonzero(orange[100:]) == 0
+    # Direction guidance occupies the established top-right card.  Amber
+    # operator status at the left is a different, non-guidance UI element.
+    assert np.count_nonzero(orange[50:128, 400:]) == 0
 
 
 def test_plan_is_adopted_and_processing_continues_with_real_rclpy_logger(monkeypatch):
@@ -822,9 +853,9 @@ def test_offscreen_guidance_records_only_for_fresh_stable_real_path():
     viewer_node.ArPathViewerNode._tick(fake)
     guided = fake._writer.frames[-1]
     guided_orange = (
-        (guided[120:, :, 2] > 180)
-        & (guided[120:, :, 1] > 80)
-        & (guided[120:, :, 0] < 80)
+        (guided[50:128, 400:, 2] > 180)
+        & (guided[50:128, 400:, 1] > 80)
+        & (guided[50:128, 400:, 0] < 80)
     )
     assert np.count_nonzero(guided_orange) > 100
 
@@ -832,9 +863,9 @@ def test_offscreen_guidance_records_only_for_fresh_stable_real_path():
     viewer_node.ArPathViewerNode._tick(fake)
     unstable = fake._writer.frames[-1]
     unstable_orange = (
-        (unstable[120:, :, 2] > 180)
-        & (unstable[120:, :, 1] > 80)
-        & (unstable[120:, :, 0] < 80)
+        (unstable[50:128, 400:, 2] > 180)
+        & (unstable[50:128, 400:, 1] > 80)
+        & (unstable[50:128, 400:, 0] < 80)
     )
     assert np.count_nonzero(unstable_orange) == 0
 
@@ -852,9 +883,9 @@ def test_offscreen_guidance_records_only_for_fresh_stable_real_path():
     viewer_node.ArPathViewerNode._tick(fake)
     stale = fake._writer.frames[-1]
     stale_orange = (
-        (stale[120:, :, 2] > 180)
-        & (stale[120:, :, 1] > 80)
-        & (stale[120:, :, 0] < 80)
+        (stale[50:128, 400:, 2] > 180)
+        & (stale[50:128, 400:, 1] > 80)
+        & (stale[50:128, 400:, 0] < 80)
     )
     assert np.count_nonzero(stale_orange) == 0
 
@@ -1781,3 +1812,43 @@ def test_mismatched_finished_generation_never_renders_complete(monkeypatch):
     assert fake._route_completion is None
     viewer_node.ArPathViewerNode._tick(fake)
     assert rendered[-1] != 'ROUTE COMPLETE'
+
+
+def test_verified_follower_and_real_plan_feed_mission_hud(monkeypatch):
+    calls = []
+
+    def record(image, segments, state, *args, **kwargs):
+        calls.append(kwargs)
+        return image.copy()
+
+    monkeypatch.setattr(viewer_node, 'render_frame', record)
+    fake = make_viewer()
+    viewer_node.ArPathViewerNode._on_reference_follower_state(
+        fake, reference_follower_message(
+            index=2, number=12, generation=4, activity=1, allowed=True,
+        ),
+    )
+    viewer_node.ArPathViewerNode._on_path(
+        fake, path_message(((0.1, 0.0, 0.0), (1.4, 0.0, 0.0)))
+    )
+    viewer_node.ArPathViewerNode._tick(fake)
+    mission = calls[-1]['mission_display']
+    # The Viewer joined at index 2, so earlier waypoints are not falsely
+    # claimed as observed passes.
+    assert mission.passed == 0
+    assert mission.total == 6
+    assert mission.next_number == 12
+    assert mission.next_distance_m is not None
+
+
+def test_person_search_ui_uses_dedicated_actual_worker_topic_state():
+    fake = type('Fake', (), {})()
+    fake._person_search_state_lock = threading.Lock()
+    fake._person_search_active = False
+    messages = []
+    fake._log_info = messages.append
+    viewer_node.ArPathViewerNode._on_person_search_active(
+        fake, SimpleNamespace(data=True)
+    )
+    assert fake._person_search_active is True
+    assert messages == ['person_search_ui active=true']

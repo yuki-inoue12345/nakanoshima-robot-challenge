@@ -59,6 +59,7 @@ class WaypointProgressGate:
         self.timeout_sec = float(timeout_sec)
         self.expected_frame = str(expected_frame)
         self._view: WaypointGoalView | None = None
+        self._last_verified_view: WaypointGoalView | None = None
         self._activity: FollowerActivityView | None = None
         self._lock = threading.RLock()
         self.reason = 'waiting_for_follower_state'
@@ -76,6 +77,7 @@ class WaypointProgressGate:
     def clear(self, reason: str, *, clear_activity: bool = True) -> None:
         with self._lock:
             self._view = None
+            self._last_verified_view = None
             if clear_activity:
                 self._activity = None
             self.reason = str(reason)
@@ -117,6 +119,17 @@ class WaypointProgressGate:
             self.clear(str(exc))
             return False
 
+        last_verified = WaypointGoalView(
+            route_hash,
+            index,
+            number,
+            mode,
+            goal_generation,
+            stamp,
+            int(path_generation) + 1,
+            waypoint_count,
+        )
+        self._last_verified_view = last_verified
         if activity != _NAVIGATING_ACTIVITY or not bool(message.reference_allowed):
             self._view = None
             self._activity = FollowerActivityView(activity, stamp)
@@ -146,6 +159,7 @@ class WaypointProgressGate:
             minimum_generation,
             waypoint_count,
         )
+        self._last_verified_view = self._view
         self._activity = None
         self.reason = (
             'waiting_for_plan_after_goal_change'
@@ -309,3 +323,13 @@ class WaypointProgressGate:
     def current_view(self) -> WaypointGoalView | None:
         with self._lock:
             return self._view
+
+    @property
+    def last_verified_view(self) -> WaypointGoalView | None:
+        """Fresh identity metadata, including explicit non-navigating states.
+
+        This does not authorize a Path or guidance.  It exists solely for
+        truthful mission/stop text while the Follower is holding.
+        """
+        with self._lock:
+            return self._last_verified_view

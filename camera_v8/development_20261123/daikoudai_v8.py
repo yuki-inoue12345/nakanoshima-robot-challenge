@@ -836,6 +836,8 @@ def run_person_search_server_mode(argv: Optional[List[str]] = None) -> None:
             self._busy = False
             self._busy_conflict = False
             self._lock = threading.Lock()
+            self._search_active_lock = threading.Lock()
+            self._search_active_state = False
             self._last_arrival_state = False
             self._worker_thread: Optional[threading.Thread] = None
             self._shutdown_requested = threading.Event()
@@ -861,6 +863,22 @@ def run_person_search_server_mode(argv: Optional[List[str]] = None) -> None:
             )
             self.done_pub = self.create_publisher(Bool, args.done_topic, 10)
             self.detail_pub = self.create_publisher(String, args.detail_topic, 10)
+            active_qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            # Informational UI state only. This topic never admits, cancels,
+            # releases, or otherwise controls a person-search session.
+            self.search_active_pub = self.create_publisher(
+                Bool, "/koko/person_search/active", active_qos
+            )
+            initial_search_state = Bool()
+            initial_search_state.data = False
+            self.search_active_pub.publish(initial_search_state)
+            self._search_active_timer = self.create_timer(
+                0.5, self._publish_search_active_heartbeat
+            )
             arrival_ack_qos = QoSProfile(
                 depth=10,
                 reliability=ReliabilityPolicy.RELIABLE,
@@ -880,6 +898,9 @@ def run_person_search_server_mode(argv: Optional[List[str]] = None) -> None:
             self.get_logger().info(f"listening: {args.arrival_topic}")
             self.get_logger().info(f"publishing safe-to-advance completion: {args.done_topic}")
             self.get_logger().info(f"publishing detail: {args.detail_topic}")
+            self.get_logger().info(
+                "publishing actual worker state: /koko/person_search/active"
+            )
             self.get_logger().info("Navigation owns /stop for person-search sessions")
             self.get_logger().info(
                 f"publishing arrival callback ACK: {DEFAULT_ARRIVAL_ACK_TOPIC}"
@@ -916,6 +937,20 @@ def run_person_search_server_mode(argv: Optional[List[str]] = None) -> None:
             detail_msg = String()
             detail_msg.data = json_dumps(payload)
             self.detail_pub.publish(detail_msg)
+
+        def publish_search_active(self, active: bool) -> None:
+            with self._search_active_lock:
+                self._search_active_state = bool(active)
+            message = Bool()
+            message.data = bool(active)
+            self.search_active_pub.publish(message)
+
+        def _publish_search_active_heartbeat(self) -> None:
+            with self._search_active_lock:
+                active = self._search_active_state
+            message = Bool()
+            message.data = active
+            self.search_active_pub.publish(message)
 
         def mission_status(self) -> str:
             return "MISSION_SUCCESS" if mission_success(self.target_states) else "MISSION_INCOMPLETE"
@@ -1046,6 +1081,7 @@ def run_person_search_server_mode(argv: Optional[List[str]] = None) -> None:
                         "drive recorder Camera release was not confirmed; search not started"
                     )
                 admission_ready = True
+                self.publish_search_active(True)
                 self.get_logger().info(f"person search started: area_index={area_index}")
                 self.get_logger().info(
                     'v8_pipeline_configuration '
@@ -1100,6 +1136,14 @@ def run_person_search_server_mode(argv: Optional[List[str]] = None) -> None:
             except Exception as exc:
                 detail = worker_error_detail(exc, "WORKER_FATAL")
             finally:
+                # Clear the display state at the actual worker boundary.  Do
+                # not use arrival ACK as a proxy for active processing.
+                try:
+                    self.publish_search_active(False)
+                except Exception as exc:
+                    self.get_logger().warning(
+                        f"person search UI state clear failed: {exc}"
+                    )
                 # Preserve unconditional ownership cleanup, including worker
                 # aborts. No terminal can release Robot before this finishes.
                 # False is a normal no-op (e.g. recording OFF).

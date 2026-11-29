@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from ar_path_viewer.odometry_distance import SessionOdomTravelDistanceMeter
+from ar_path_viewer.operator_ui import MissionDisplay, StopDisplay
 from ar_path_viewer.rendering import render_frame
 from ar_path_viewer.viewer_node import ArPathViewerNode, _travel_distance_labels
 
@@ -69,6 +70,62 @@ def test_mapping_rendering_never_invents_nav_path_and_draws_end_card():
     assert not np.array_equal(ready, image)
     assert not np.array_equal(moving, ready)
     assert not np.array_equal(ended, moving)
+
+
+def test_manual_mapping_renderer_rejects_all_autonomous_ui_pixels():
+    """A stale autonomous input cannot leak into the mapping recording."""
+    image = np.full((480, 640, 3), 17, dtype=np.uint8)
+    baseline = render_frame(
+        image.copy(), [], 'MANUAL MAPPING',
+        travel_distance_status='ODOM TRAVELED: ~2.4 m',
+        travel_distance_status_ja='走行距離：約 2.4 m',
+        debug_overlay=False,
+        operation_mode='manual_mapping',
+    )
+    polluted = render_frame(
+        image.copy(), [((20, 420), (580, 180))], 'MANUAL MAPPING',
+        reference_segments=[((30, 430), (560, 160))],
+        navigation_status='STOPPED',
+        observed_rotation_status='ROTATE LEFT',
+        mission_display=MissionDisplay(3, 10, 4, 1.2, 7.5, False, 83.0),
+        stop_display=StopDisplay(4.0, 7.5, False, '人物探索中'),
+        operator_statuses=('PERSON SEARCH', 'MAP SWITCHING'),
+        person_search_active=True,
+        robot_view_enabled=True,
+        robot_view_expanded=True,
+        travel_distance_status='ODOM TRAVELED: ~2.4 m',
+        travel_distance_status_ja='走行距離：約 2.4 m',
+        debug_overlay=False,
+        operation_mode='manual_mapping',
+    )
+    # Pixel equality checks the actual recorded frame, not only parameters.
+    assert np.array_equal(polluted, baseline)
+
+    autonomous = render_frame(
+        image.copy(), [], 'MANUAL MAPPING',
+        operator_statuses=('PERSON SEARCH',),
+        person_search_active=True,
+        debug_overlay=False,
+        operation_mode='autonomous',
+    )
+    assert not np.array_equal(autonomous, baseline)
+
+
+def test_manual_mapping_ignores_person_search_heartbeat_defensively():
+    fake = SimpleNamespace(
+        _operation_mode='manual_mapping',
+        _person_search_active=False,
+        _person_search_active_received_monotonic=0.0,
+        _person_search_state_lock=None,
+        _log_info=lambda message: (_ for _ in ()).throw(
+            AssertionError(f'unexpected log: {message}')
+        ),
+    )
+    ArPathViewerNode._on_person_search_active(
+        fake, SimpleNamespace(data=True)
+    )
+    assert fake._person_search_active is False
+    assert fake._person_search_active_received_monotonic == 0.0
 
 
 def test_odom_is_ignored_until_r_and_after_finish():

@@ -25,6 +25,7 @@ from robotbase_waypoint_interfaces.msg import (
     WaypointFollowerState,
 )
 from tf2_ros import Buffer, TransformListener
+from std_msgs.msg import Bool
 
 from .camera_model import CameraUndistorter
 from .costmap_overlay import (
@@ -104,6 +105,13 @@ from .session_log import SessionLog, resolve_session_paths
 from .tf_adapter import transform_message_points
 from .viewer_logic import PathDisplayGeometry, evaluate_path_state
 from .waypoint_progress import WaypointProgressGate
+from .operator_ui import (
+    MissionDisplay,
+    LocalizationStatusGate,
+    ReplanningDisplayGate,
+    StopDisplay,
+    StopMotionGate,
+)
 
 
 class ArPathViewerNode(Node):
@@ -130,6 +138,7 @@ class ArPathViewerNode(Node):
             "reference_follower_state_topic": "/waypoint_follower/reference_state",
             "reference_path_timeout_sec": 6.5,
             "reference_follower_timeout_sec": 2.5,
+            "person_search_active_topic": "/koko/person_search/active",
             "waypoint_distance_enabled": True,
             # Read-only perception overlay. Production remains opt-in until
             # the NUC topic contract and real C920 alignment are verified.
@@ -637,6 +646,25 @@ class ArPathViewerNode(Node):
         # Always measures physical travel since THIS viewer session began.
         # Does not depend on a temporarily missing legacy Follower heartbeat.
         self._session_distance_meter = SessionOdomTravelDistanceMeter()
+        autonomous_ui = self._operation_mode == "autonomous"
+        self._stop_motion_gate = StopMotionGate() if autonomous_ui else None
+        self._replanning_display_gate = (
+            ReplanningDisplayGate(1.0) if autonomous_ui else None
+        )
+        self._localization_status_gate = (
+            LocalizationStatusGate(2.0, 3.0) if autonomous_ui else None
+        )
+        self._mission_started_monotonic = None
+        self._mission_last_view = None
+        self._mission_start_index = None
+        self._mission_ui_cached = None
+        self._mission_ui_last_update = 0.0
+        self._stop_ui_distance = None
+        self._person_search_active = False
+        self._person_search_active_received_monotonic = 0.0
+        self._person_search_state_lock = (
+            threading.Lock() if autonomous_ui else None
+        )
         self._travel_session_lock = threading.RLock()
         self._autonomous_session_identity = None
         self._route_completion = None
@@ -902,10 +930,12 @@ class ArPathViewerNode(Node):
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.VOLATILE,
         )
-        self._subscription = self.create_subscription(
-            PathMessage, self._str("path_topic"), self._on_path, qos,
-            callback_group=self._route_callback_group,
-        )
+        self._subscription = None
+        if self._operation_mode == "autonomous":
+            self._subscription = self.create_subscription(
+                PathMessage, self._str("path_topic"), self._on_path, qos,
+                callback_group=self._route_callback_group,
+            )
         self._costmap_subscription = None
         if self._perception_costmap_enabled:
             costmap_qos = QoSProfile(
@@ -941,9 +971,16 @@ class ArPathViewerNode(Node):
             Odometry, self._str('rotation_odom_topic'),
             self._on_rotation_odom, 100,
         )
-        self._follower_log_subscription = self.create_subscription(
-            Log, '/rosout', self._on_follower_log, 100,
-        )
+        self._person_search_active_subscription = None
+        self._follower_log_subscription = None
+        if self._operation_mode == "autonomous":
+            self._person_search_active_subscription = self.create_subscription(
+                Bool, self._str("person_search_active_topic"),
+                self._on_person_search_active, reference_state_qos,
+            )
+            self._follower_log_subscription = self.create_subscription(
+                Log, '/rosout', self._on_follower_log, 100,
+            )
         self._reference_follower_subscription = None
         self._route_destination = None
         if self._reference_enabled or self._waypoint_distance_enabled:
@@ -957,12 +994,14 @@ class ArPathViewerNode(Node):
         # The robot AMCL publisher is RELIABLE + TRANSIENT_LOCAL.
         # Request its latest retained sample on Viewer startup; the monitor
         # still rejects latched samples with stale header timestamps.
-        self._amcl_subscription = self.create_subscription(
-            PoseWithCovarianceStamped,
-            self._str("amcl_pose_topic"),
-            self._on_amcl_pose,
-            reference_state_qos,
-        )
+        self._amcl_subscription = None
+        if self._operation_mode == "autonomous":
+            self._amcl_subscription = self.create_subscription(
+                PoseWithCovarianceStamped,
+                self._str("amcl_pose_topic"),
+                self._on_amcl_pose,
+                reference_state_qos,
+            )
         output_video = "" if self._session_paths.video is None else str(
             self._session_paths.video
         )
@@ -1514,8 +1553,17 @@ class ArPathViewerNode(Node):
         if (stamp <= 0.0 or abs(now - stamp) > 0.75
                 or str(message.header.frame_id)
                 != self._str('rotation_odom_frame')):
+            stop_gate = getattr(self, '_stop_motion_gate', None)
+            if stop_gate is not None:
+                stop_gate.clear()
             self._odom_rotation_gate.clear()
             return
+        stop_gate = getattr(self, '_stop_motion_gate', None)
+        if stop_gate is not None:
+            stop_gate.update(
+                message.twist.twist.linear.x,
+                message.twist.twist.angular.z,
+            )
         meter = getattr(self, '_odom_distance_meter', None)
         if meter is not None:
             # Only valid /odom/filtered timestamp and frame enter this meter.
@@ -1532,6 +1580,18 @@ class ArPathViewerNode(Node):
                 self._log_info(
                     f'measured_in_place_rotation direction={direction!r}'
                 )
+
+    def _on_person_search_active(self, message: Bool) -> None:
+        """Observe V8 worker activity; this callback never controls V8."""
+        if getattr(self, "_operation_mode", "autonomous") != "autonomous":
+            return
+        active = bool(message.data)
+        with self._person_search_state_lock:
+            previous = self._person_search_active
+            self._person_search_active = active
+            self._person_search_active_received_monotonic = time.monotonic()
+        if active != previous:
+            self._log_info(f"person_search_ui active={str(active).lower()}")
 
     def _on_follower_log(self, message: Log) -> None:
         """Only the real Follower threshold event can confirm final arrival."""
@@ -1609,6 +1669,9 @@ class ArPathViewerNode(Node):
         )
         if progress_accepted:
             self._update_autonomous_travel_session(message)
+            self._mission_last_view = self._waypoint_progress_gate.current_view
+            if getattr(self, '_mission_started_monotonic', None) is None:
+                self._mission_started_monotonic = time.monotonic()
             destination = getattr(self, '_route_destination', None)
             if destination is not None and (
                 destination.route_sha256 != str(message.route_sha256)
@@ -1704,6 +1767,10 @@ class ArPathViewerNode(Node):
                 self._autonomous_session_identity = identity
                 self._route_completion = None
                 self._final_waypoint_success = None
+                self._mission_start_index = int(message.next_waypoint_index)
+                if new_run or getattr(self, '_mission_started_monotonic', None) is None:
+                    self._mission_started_monotonic = time.monotonic()
+                self._stop_ui_distance = None
                 self._log_info(
                     'autonomous_odom_session_started '
                     f'route={identity[0][:12]} waypoint_count={identity[1]} '
@@ -2043,7 +2110,11 @@ class ArPathViewerNode(Node):
         # those booleans repeatedly while the main thread can change them.
         ui_state = ArPathViewerNode._ui_state_snapshot(self)
         debug_overlay = ui_state["_debug_overlay"]
+        operation_mode = getattr(self, "_operation_mode", "autonomous")
+        autonomous_mode = operation_mode == "autonomous"
         robot_view_enabled = bool(
+            autonomous_mode
+            and
             getattr(self, "_perception_minimap_enabled", False)
             and ui_state["_perception_minimap_visible"]
         )
@@ -2129,7 +2200,13 @@ class ArPathViewerNode(Node):
         delayed_frame = None
         retry_delayed_frame = False
         camera_pipeline_mode = "direct"
-        frame_delay = getattr(self, "_perception_frame_delay", None)
+        # Manual mapping has no image-time navigation overlay to synchronize.
+        # Keep its latest-only C920 preview direct instead of running the
+        # autonomous perception delay queue.
+        frame_delay = (
+            getattr(self, "_perception_frame_delay", None)
+            if autonomous_mode else None
+        )
         if frame_delay is not None:
             camera_pipeline_mode = "preview_sync_wait"
             if preview_image is None:
@@ -2159,7 +2236,9 @@ class ArPathViewerNode(Node):
         waypoint_status = ""
         final_waypoint_status = ""
         navigation_status = ""
-        base_localization_status = self._localization.status()
+        base_localization_status = (
+            self._localization.status() if autonomous_mode else None
+        )
         localization_warning = None
         render_started_monotonic = time.monotonic()
         render_duration_sec = 0.0
@@ -2167,56 +2246,71 @@ class ArPathViewerNode(Node):
             image = np.zeros((self._intrinsics.height, self._intrinsics.width, 3), np.uint8)
             state = "CAMERA UNAVAILABLE"
             detail = "image source returned no frame"
-            localization_warning = ArPathViewerNode._localization_warning_for_frame(
-                self,
-                base_localization_status,
-                tf_checked=False,
-                tf_available=False,
-                tf_detail="",
+            localization_warning = (
+                ArPathViewerNode._localization_warning_for_frame(
+                    self,
+                    base_localization_status,
+                    tf_checked=False,
+                    tf_available=False,
+                    tf_detail="",
+                ) if autonomous_mode else None
             )
             frame = render_frame(
                 image, [], state, debug_overlay=debug_overlay,
-                localization_warning=localization_warning,
+                localization_warning=(
+                    localization_warning if autonomous_mode else None
+                ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         elif self._camera_error:
             state = "CAMERA UNAVAILABLE"
             detail = self._camera_error
-            localization_warning = ArPathViewerNode._localization_warning_for_frame(
-                self,
-                base_localization_status,
-                tf_checked=False,
-                tf_available=False,
-                tf_detail="",
+            localization_warning = (
+                ArPathViewerNode._localization_warning_for_frame(
+                    self,
+                    base_localization_status,
+                    tf_checked=False,
+                    tf_available=False,
+                    tf_detail="",
+                ) if autonomous_mode else None
             )
             render_started_monotonic = time.monotonic()
             frame = render_frame(
                 image, [], state, detail=detail,
                 debug_overlay=debug_overlay,
-                localization_warning=localization_warning,
+                localization_warning=(
+                    localization_warning if autonomous_mode else None
+                ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         elif self._config_error:
             state = "INVALID CONFIG"
             detail = self._config_error
-            localization_warning = ArPathViewerNode._localization_warning_for_frame(
-                self,
-                base_localization_status,
-                tf_checked=False,
-                tf_available=False,
-                tf_detail="",
+            localization_warning = (
+                ArPathViewerNode._localization_warning_for_frame(
+                    self,
+                    base_localization_status,
+                    tf_checked=False,
+                    tf_available=False,
+                    tf_detail="",
+                ) if autonomous_mode else None
             )
             render_started_monotonic = time.monotonic()
             frame = render_frame(
                 image, [], state, detail=detail,
                 debug_overlay=debug_overlay,
-                localization_warning=localization_warning,
+                localization_warning=(
+                    localization_warning if autonomous_mode else None
+                ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         elif getattr(self, "_operation_mode", "autonomous") == "manual_mapping":
@@ -2257,6 +2351,7 @@ class ArPathViewerNode(Node):
                 image, [], state, debug_overlay=debug_overlay,
                 travel_distance_status=distance_ascii,
                 travel_distance_status_ja=distance_ja,
+                operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         elif waiting_for_delayed_frame:
@@ -2298,12 +2393,14 @@ class ArPathViewerNode(Node):
                 ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         else:
             state, snapshot = self._path_store.state()
             segments = []
             reference_segments = []
+            progress = None
             reference_enabled = bool(
                 getattr(self, "_reference_enabled", False)
             )
@@ -3291,6 +3388,12 @@ class ArPathViewerNode(Node):
                         5.0, clock=self._ros_now_sec
                     )
                     self._costmap_alert_history_gate = history_gate
+                if candidate is not None and costmap_alert is None:
+                    # A newly observed class is still passing the existing
+                    # confirmation gate.  Never keep a lower-priority old
+                    # card on screen while stronger current evidence is being
+                    # evaluated; this does not bypass confirmation.
+                    history_gate.clear()
                 costmap_alert_history = history_gate.update(
                     costmap_alert,
                     evaluation_status=costmap_alert_evaluation,
@@ -3494,6 +3597,109 @@ class ArPathViewerNode(Node):
                         ),
                     )
                 )
+            mission_display = None
+            stop_display = None
+            operator_statuses = []
+            person_lock = getattr(self, '_person_search_state_lock', None)
+            if person_lock is None:
+                person_search_active = False
+            else:
+                with person_lock:
+                    person_search_active = bool(
+                        self._person_search_active
+                        and time.monotonic() - getattr(
+                            self, '_person_search_active_received_monotonic', 0.0
+                        ) <= 1.5
+                    )
+            # Keep the localization warning as the single authoritative panel;
+            # the new status HUD must not duplicate it.
+            if localization_warning is None:
+                if state in ("NO PATH", "PATH STALE", "TF UNAVAILABLE", "LOCALIZING"):
+                    operator_statuses.append(state)
+                elif state == "LOCALIZATION UNSTABLE":
+                    operator_statuses.append("LOCALIZATION UNSTABLE")
+                localization_gate = getattr(
+                    self, '_localization_status_gate', None
+                )
+                if localization_gate is not None:
+                    localization_notice = localization_gate.update(
+                        bool(localization is not None and localization.stable)
+                    )
+                    if localization_notice is not None:
+                        operator_statuses.append(localization_notice)
+            replan_gate = getattr(self, '_replanning_display_gate', None)
+            if replan_gate is not None and replan_gate.update(state == "REPLANNING"):
+                operator_statuses.append("REPLANNING")
+            mission_view = (
+                self._waypoint_progress_gate.current_view
+                or self._waypoint_progress_gate.last_verified_view
+                or getattr(self, '_mission_last_view', None)
+            )
+            if (
+                route_completion is None
+                and getattr(self, '_operation_mode', 'autonomous') == 'autonomous'
+                and mission_view is not None
+                and 0.0 <= self._ros_now_sec() - mission_view.stamp_sec
+                <= self._waypoint_progress_gate.timeout_sec
+            ):
+                odom_snapshot = self._session_distance_meter.live_snapshot()
+                next_distance = (
+                    progress.remaining_path_m
+                    if progress is not None and state in ("ACTIVE", "PATH OUT OF VIEW")
+                    else None
+                )
+                started = getattr(self, '_mission_started_monotonic', None)
+                mission_display = MissionDisplay(
+                    passed=max(
+                        0, mission_view.next_index - int(getattr(
+                            self, '_mission_start_index', mission_view.next_index
+                        ))
+                    ),
+                    total=max(
+                        1, mission_view.waypoint_count - int(getattr(
+                            self, '_mission_start_index', mission_view.next_index
+                        ))
+                    ),
+                    next_number=mission_view.next_number,
+                    next_distance_m=next_distance,
+                    odom_distance_m=(
+                        odom_snapshot.observed_m if odom_snapshot.available else None
+                    ),
+                    odom_lower_bound=odom_snapshot.is_observed_lower_bound,
+                    elapsed_sec=(
+                        None if started is None else max(0.0, time.monotonic() - started)
+                    ),
+                )
+                ui_now = time.monotonic()
+                last_ui = getattr(self, '_mission_ui_last_update', 0.0)
+                cached_ui = getattr(self, '_mission_ui_cached', None)
+                if cached_ui is not None and ui_now - last_ui < 0.25:
+                    mission_display = cached_ui
+                else:
+                    self._mission_ui_cached = mission_display
+                    self._mission_ui_last_update = ui_now
+                stop_gate = getattr(self, '_stop_motion_gate', None)
+                truly_stopped = bool(
+                    stop_gate is not None and stop_gate.is_stopped()
+                    and state == "NAVIGATION HOLD"
+                )
+                if truly_stopped:
+                    if getattr(self, '_stop_ui_distance', None) is None:
+                        self._stop_ui_distance = odom_snapshot
+                    frozen = self._stop_ui_distance
+                    reason = "人物探索中" if person_search_active else "理由不明"
+                    if navigation_status == "UPDATING ROUTE":
+                        reason = "経路更新中"
+                    stop_display = StopDisplay(
+                        elapsed_sec=stop_gate.elapsed(),
+                        odom_distance_m=(
+                            frozen.observed_m if frozen.available else None
+                        ),
+                        odom_lower_bound=frozen.is_observed_lower_bound,
+                        reason_japanese=reason,
+                    )
+                else:
+                    self._stop_ui_distance = None
             render_started_monotonic = time.monotonic()
             frame = render_frame(
                 image,
@@ -3551,6 +3757,11 @@ class ArPathViewerNode(Node):
                 localization_warning=localization_warning,
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                mission_display=mission_display,
+                stop_display=stop_display,
+                operator_statuses=operator_statuses,
+                person_search_active=person_search_active,
+                operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         self._diagnostics.state_changed(state, detail)

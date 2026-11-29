@@ -242,7 +242,7 @@ def test_minimap_keeps_robot_left_on_image_left_and_cost_classes_distinct():
     # In base coordinates +y is robot-left.  The forward-up minimap must keep
     # that point left of center independently of robot yaw in the world.
     points = np.asarray((
-        (0.5, 0.2, 0.0),
+        (0.5, 1.0, 0.0),
         (1.0, 0.5, 0.0),
         (1.0, -0.5, 0.0),
     ))
@@ -253,9 +253,9 @@ def test_minimap_keeps_robot_left_on_image_left_and_cost_classes_distinct():
 
     draw_costmap_minimap(frame, minimap, size_px=142, range_m=3.0)
 
-    assert tuple(frame[250, 551]) == (90, 80, 65)
-    assert tuple(frame[231, 540]) == (20, 190, 230)
-    assert tuple(frame[231, 578]) == (205, 45, 235)
+    assert tuple(frame[207, 539]) == (90, 80, 65)
+    assert tuple(frame[197, 549]) == (20, 190, 230)
+    assert tuple(frame[197, 568]) == (205, 45, 235)
 
 
 def test_minimap_single_lethal_survives_many_unremarkable_cells():
@@ -269,13 +269,13 @@ def test_minimap_single_lethal_survives_many_unremarkable_cells():
         frame, CostmapMinimap(points, costs, None, 60, 100),
         size_px=142, range_m=3.0,
     )
-    assert tuple(frame[231, 540]) == (205, 45, 235)
+    assert tuple(frame[197, 549]) == (205, 45, 235)
 
 
 def test_minimap_priority_keeps_each_sparse_cost_class():
     # 6000 visible cells, only three semantically significant.
     points = np.tile(np.array(((1.0, 0.0, 0.0),)), (6000, 1))
-    targets = ((1, 0.5, 100), (2, -0.5, 80), (3, 0.0, -1))
+    targets = ((1, 0.5, 100), (2, -0.5, 80), (3, 1.0, -1))
     costs = np.zeros(6000, dtype=np.int16)
     for index, side, value in targets:
         points[index] = (1.0, side, 0.0)
@@ -285,9 +285,9 @@ def test_minimap_priority_keeps_each_sparse_cost_class():
         frame, CostmapMinimap(points, costs, None, 60, 100),
         size_px=142, range_m=3.0,
     )
-    assert tuple(frame[231, 540]) == (205, 45, 235)
-    assert tuple(frame[231, 578]) == (20, 190, 230)
-    assert tuple(frame[231, 559]) == (90, 80, 65)
+    assert tuple(frame[197, 549]) == (205, 45, 235)
+    assert tuple(frame[197, 568]) == (20, 190, 230)
+    assert tuple(frame[197, 539]) == (90, 80, 65)
 
 
 def test_minimap_budget_prefers_lethal_over_plentiful_high_cells():

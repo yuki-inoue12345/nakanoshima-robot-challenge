@@ -578,7 +578,7 @@ def test_large_warning_has_ascii_fallback_without_optional_japanese_font(monkeyp
     assert np.count_nonzero(warned[112:198, 15:405]) > 1000
 
 
-def test_recent_alert_history_is_visually_distinct_from_live_warning():
+def test_minimum_alert_hold_uses_live_panel_but_marks_evidence_unconfirmed():
     image = np.full((480, 640, 3), 55, np.uint8)
     alert = CostmapAlert(
         "LETHAL COST NEAR PATH", "lethal_path", "path_distance_m=0.1"
@@ -593,10 +593,8 @@ def test_recent_alert_history_is_visually_distinct_from_live_warning():
     region = np.s_[109:202, 10:411]
     assert not np.array_equal(history[region], image[region])
     assert not np.array_equal(history[region], live[region])
-    # Historical state is muted and must not reproduce the live red alert.
-    assert np.count_nonzero(history[region][:, :, 2] > 230) < np.count_nonzero(
-        live[region][:, :, 2] > 230
-    )
+    # Same alert card and semantic color, with an explicit evidence-state tag.
+    assert np.count_nonzero(history[region][:, :, 2] > 230) > 500
 
 
 def test_localization_warning_active_recent_and_costmap_can_coexist():
@@ -626,6 +624,20 @@ def test_localization_warning_active_recent_and_costmap_can_coexist():
     assert not np.array_equal(
         active[207:266, 10:411], recent[207:266, 10:411]
     )
+
+
+def test_costmap_minimum_display_reuses_same_panel_and_marks_cleared():
+    image = np.zeros((480, 640, 3), np.uint8)
+    alert = CostmapAlert("LETHAL COST NEAR PATH", "lethal_path", "path_distance_m=0.20")
+    held = render_frame(
+        image, [], "NO PATH",
+        costmap_alert_history=CostmapAlertHistory(
+            alert=alert, age_sec=1.0, current_status="CLEARED"
+        ),
+    )
+    # The existing current-alert region is used; the retired history region
+    # is not drawn as an independent card.
+    assert np.count_nonzero(held[104:203, 10:475]) > 1000
 
 
 def test_recorded_composite_keeps_fixed_size_panel_and_warning(tmp_path):
