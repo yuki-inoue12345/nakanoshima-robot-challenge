@@ -1,10 +1,13 @@
 """Verify fail-closed interoperability with the Launcher2 legacy follower."""
 
 from pathlib import Path
+import subprocess
+import sys
 from time import monotonic
 from types import SimpleNamespace
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
+from ar_reference_planner import legacy_follower_bridge
 from ar_reference_planner.follower_state import (
     FollowerSnapshot,
     validate_snapshot,
@@ -229,7 +232,8 @@ def test_old_plan_is_rejected_after_goal_generation_change(tmp_path):
     assert reason == 'legacy_progress_verified'
 
 
-def test_goal_change_immediately_invalidates_previous_verified_progress():
+def test_goal_change_immediately_invalidates_previous_verified_progress(monkeypatch):
+    monkeypatch.setattr(legacy_follower_bridge, 'monotonic_ns', lambda: 50)
     status = GoalStatus()
     status.status = GoalStatus.STATUS_EXECUTING
     status.goal_info.goal_id.uuid = [2] * 16
@@ -257,7 +261,7 @@ def test_goal_change_immediately_invalidates_previous_verified_progress():
 
     LegacyFollowerBridge._on_status(fake, 'to_pose', message)
 
-    assert fake._goal_generation == 5
+    assert fake._goal_generation == 50
     assert fake._last_progress is None
     assert invalidations == [(
         'verified-old-progress',
@@ -773,3 +777,30 @@ def test_scoped_follower_get_service_preserves_legacy_parameter_names():
     LegacyFollowerBridge._on_parameter_list(fake, list_future)
     assert requested == [['waypoint_file', 'navigation_mode', 'map_frame']]
     assert fake._parameter_future is get_future
+
+
+def test_goal_generation_increases_across_bridge_restart(monkeypatch):
+    """New bridge instance starts at zero but cannot reuse a prior epoch."""
+    times = iter((1000, 1100, 1200, 1200))
+    monkeypatch.setattr(legacy_follower_bridge, 'monotonic_ns', lambda: next(times))
+    allocate = legacy_follower_bridge.next_goal_generation
+    old_configuration = allocate(0)
+    old_goal = allocate(old_configuration)
+    restarted = allocate(0)
+    new_goal = allocate(restarted)
+    assert old_configuration < old_goal < restarted < new_goal
+    # uint64 fields must carry the large boot-local identifier without loss.
+    state = WaypointFollowerState()
+    state.goal_generation = new_goal
+    assert state.goal_generation == new_goal
+
+
+def test_generation_is_monotonic_in_separate_bridge_processes():
+    """Exercise the real clock across two independently started processes."""
+    code = ('from ar_reference_planner.legacy_follower_bridge import '
+            'next_goal_generation; print(next_goal_generation(0))')
+    old = int(subprocess.check_output(
+        [sys.executable, '-c', code], text=True, timeout=10).strip())
+    restarted = int(subprocess.check_output(
+        [sys.executable, '-c', code], text=True, timeout=10).strip())
+    assert 0 < old < restarted < 2**64

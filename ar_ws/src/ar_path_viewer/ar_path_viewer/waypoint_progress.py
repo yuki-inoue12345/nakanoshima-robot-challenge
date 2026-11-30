@@ -271,20 +271,16 @@ class WaypointProgressGate:
         if view.navigation_mode != "to_pose":
             return (f"NEXT WP: -- | FINAL WP (last of {view.waypoint_count}): -- "
                     "(MULTI-GOAL)")
-        # This is a real Nav2 /plan-to-the-next-goal distance, not a
-        # straight-line chord or fabricated route to the final destination.
+        # The remaining polyline is not proof of the current goal endpoint.
         distance = valid_plan.split(": ", 1)[1]
         if view.next_index != view.waypoint_count - 1:
             direct = self._format_direct_destination(
                 final_direct_distance_m, final_waypoint_number,
             )
-            return (f"NEXT WP #{view.next_number}: {distance} | "
+            return (f"NEXT WP #{view.next_number} | PLAN LEFT: {distance} | "
                     f"{direct}")
-        # Only at the final verified to_pose goal do these distances coincide.
-        return (
-            f"NEXT WP #{view.next_number}: {distance} | "
-            f"FINAL WP #{view.next_number}: {distance}"
-        )
+        return (f"NEXT WP #{view.next_number} | PLAN LEFT: {distance} | "
+                f"FINAL WP #{view.next_number}")
 
     def authorizes_plan(self, now_ros_sec: float, path_generation: int) -> bool:
         """Confirm that guidance belongs to a fresh, navigating Follower goal."""

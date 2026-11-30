@@ -267,6 +267,7 @@ def test_camera_pipeline_separates_source_gui_and_recording_cadence():
             encode_duration_sec=0.002, max_encode_duration_sec=0.003,
             error_reason='', backend_name='ffmpeg_fragmented_mp4',
             fsync_count=1, max_fsync_duration_sec=0.004,
+            directory_sync_status="synced",
         ),
     )
     reporter.camera_frame_presented(
@@ -301,6 +302,7 @@ def test_camera_pipeline_separates_source_gui_and_recording_cadence():
     assert "requested_capture_fps=30.0 effective_capture_fps=30.0" in text
     assert "recording_backend=ffmpeg_fragmented_mp4" in text
     assert "recording_fsync_count=1 recording_fsync_max_ms=4.0" in text
+    assert "recording_directory_sync=synced" in text
 
 
 @pytest.mark.parametrize(

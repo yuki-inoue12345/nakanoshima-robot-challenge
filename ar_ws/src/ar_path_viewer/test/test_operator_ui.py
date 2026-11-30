@@ -236,3 +236,28 @@ def test_original_banner_details_and_reserved_rectangles(monkeypatch):
     )
     assert key == "MAP SWITCHING" and rect is None
     assert not np.any(frame)
+
+
+
+def test_mission_labels_plan_remaining_length_not_waypoint_distance(monkeypatch):
+    renderer = OperatorUiRenderer()
+    labels = []
+    original = renderer._put
+
+    def capture(card, text, *args, **kwargs):
+        labels.append(text)
+        return original(card, text, *args, **kwargs)
+
+    monkeypatch.setattr(renderer, '_put', capture)
+    frame = np.zeros((480, 640, 3), np.uint8)
+    renderer.draw_mission(frame, MissionDisplay(
+        passed=3, total=10, next_number=4, next_distance_m=1.25))
+    assert 'NEXT WP #4  |  PLAN LEFT 1.25 m' in labels
+    labels.clear()
+    renderer.draw_mission(frame, MissionDisplay(
+        passed=3, total=10, next_number=4))
+    assert 'NEXT WP #4  |  PLAN LEFT -- m' in labels
+    labels.clear()
+    renderer.draw_mission(frame, MissionDisplay(passed=10, total=10, finished=True))
+    assert 'ROUTE COMPLETE' in labels
+    assert not any('PLAN LEFT' in label for label in labels)

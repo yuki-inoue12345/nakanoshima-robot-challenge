@@ -4,6 +4,8 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import stat
+import threading
 import sys
 import time
 
@@ -288,3 +290,40 @@ def test_opencv_can_read_fragmented_mp4_without_conversion(tmp_path):
         decoded += 1
     capture.release()
     assert decoded == 30
+
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("directory_failure", (False, True))
+def test_directory_fsync_once_after_file_on_recording_worker(tmp_path, monkeypatch, directory_failure):
+    calls = []
+    original = os.fsync
+    main_thread = threading.get_ident()
+
+    def observed(fd):
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        calls.append((directory, threading.get_ident()))
+        if directory and directory_failure:
+            raise OSError(22, "directory sync unsupported")
+        return original(fd)
+
+    monkeypatch.setattr(os, 'fsync', observed)
+    destination = tmp_path / 'directory_sync.mp4'
+    sink = FragmentedMp4Writer(destination, 20.0, (64, 48),
+                               fsync_interval_sec=0.15, bitrate_bps=1500000)
+    writer = AsyncPacedVideoWriter(sink, 20.0)
+    started = time.monotonic()
+    try:
+        while time.monotonic() - started < 1.25:
+            assert writer.write(np.zeros((48, 64, 3), np.uint8))
+            time.sleep(0.05)
+        assert writer.directory_sync_status == (
+            'failed_errno_22' if directory_failure else 'synced')
+    finally:
+        writer.release()
+    assert writer.finalized and not writer.error_reason
+    assert len(calls) >= 3
+    assert calls[0][0] is False and calls[1][0] is True
+    assert sum(directory for directory, _ in calls) == 1
+    assert all(thread != main_thread for _, thread in calls)
+    _decode_all(destination)

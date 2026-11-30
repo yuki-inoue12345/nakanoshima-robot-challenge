@@ -9,7 +9,7 @@ when the modern follower's native ``reference_state_topic`` parameter exists.
 
 import math
 from pathlib import Path
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from nav2_msgs.action import NavigateThroughPoses, NavigateToPose
@@ -37,6 +37,18 @@ _ACTIVE_STATUSES = {
     GoalStatus.STATUS_ACCEPTED,
     GoalStatus.STATUS_EXECUTING,
 }
+
+
+def next_goal_generation(previous: int) -> int:
+    """
+    Allocate a boot-local uint64 generation across bridge restarts.
+
+    On the production host the monotonic clock is shared by processes. Use
+    its nanosecond value on every verified binding change, not just startup.
+    A host reboot restarts Viewer/Supervisor as well. No file, ROS contract,
+    robot controller or action client is changed.
+    """
+    return max(int(previous) + 1, monotonic_ns())
 
 
 def _goal_uuid(goal_info) -> str:
@@ -185,7 +197,7 @@ class LegacyFollowerBridge(Node):
     def _reset_goal_binding(self, reason: str) -> None:
         """Invalidate all observations that belonged to an earlier route."""
         self._goal_uuid = None
-        self._goal_generation += 1
+        self._goal_generation = next_goal_generation(self._goal_generation)
         self._plan_endpoint = None
         self._plan_received_at = None
         self._to_pose_feedback = None
@@ -377,7 +389,7 @@ class LegacyFollowerBridge(Node):
         if len(active) == 1 and active[0] != self._goal_uuid:
             previous_progress = self._last_progress
             self._goal_uuid = active[0]
-            self._goal_generation += 1
+            self._goal_generation = next_goal_generation(self._goal_generation)
             self._plan_endpoint = None
             self._plan_received_at = None
             self._to_pose_feedback = None

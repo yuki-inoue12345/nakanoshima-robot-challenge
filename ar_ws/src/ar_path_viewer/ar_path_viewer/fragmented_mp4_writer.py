@@ -52,6 +52,7 @@ class FragmentedMp4Writer:
         self._finalized = False
         self._stderr_tail: deque[str] = deque(maxlen=40)
         self._fsync_count = 0
+        self._directory_sync_status = "pending"
         self._fsync_durations: deque[float] = deque(maxlen=100)
         self._last_fsync_monotonic = float(clock())
 
@@ -170,11 +171,11 @@ class FragmentedMp4Writer:
             ) from exc
         self._sync_if_due()
 
-    def _sync_if_due(self, *, force: bool = False) -> None:
+    def _sync_if_due(self, *, force: bool = False, sync_directory: bool = True) -> None:
         if self.fsync_interval_sec == 0.0 and not force:
             return
         now = float(self._clock())
-        if (not force and
+        if (not force and self.directory_sync_status != "pending" and
                 now - self._last_fsync_monotonic < self.fsync_interval_sec):
             return
         try:
@@ -186,6 +187,21 @@ class FragmentedMp4Writer:
             os.fsync(fd)
         finally:
             os.close(fd)
+        if sync_directory and self.directory_sync_status == "pending":
+            # Persist the new directory entry after syncing the file. Normal
+            # writes/release run in the existing asynchronous recording worker.
+            # Do not stop a valid recording if directory fsync is unsupported.
+            try:
+                directory_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+                status = "synced"
+            except OSError as exc:
+                status = f"failed_errno_{exc.errno}"
+            with self._lock:
+                self._directory_sync_status = status
         duration = max(0.0, float(self._clock()) - started)
         with self._lock:
             self._last_fsync_monotonic = now
@@ -264,7 +280,9 @@ class FragmentedMp4Writer:
             except (BrokenPipeError, OSError, ValueError):
                 pass
         self._stderr_thread.join(timeout=1.0)
-        self._sync_if_due(force=True)
+        # Emergency abort may run on the caller thread. Do not add directory
+        # I/O there; the normal worker release path owns that operation.
+        self._sync_if_due(force=True, sync_directory=False)
 
     def _failure_message(self, returncode) -> str:
         with self._lock:
@@ -290,6 +308,11 @@ class FragmentedMp4Writer:
     def fsync_count(self) -> int:
         with self._lock:
             return self._fsync_count
+
+    @property
+    def directory_sync_status(self) -> str:
+        with self._lock:
+            return self._directory_sync_status
 
     @property
     def max_fsync_duration_sec(self) -> float:

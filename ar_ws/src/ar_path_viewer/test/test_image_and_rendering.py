@@ -307,13 +307,13 @@ def test_active_route_keeps_green_line_and_adds_direction_and_distance_badges():
         route,
         "ACTIVE",
         guidance=OffscreenGuidance("RIGHT", -22.0, 2.4, 2.0),
-        final_waypoint_status="NEXT WP #19: 2.4 m",
+        final_waypoint_status="NEXT WP #19 | PLAN LEFT: 2.4 m",
     )
 
     # Existing projected line remains green and unchanged away from the badges.
     assert np.array_equal(frame[292:304, 300:340], baseline[292:304, 300:340])
     assert np.count_nonzero(frame[:, :, 1] > 180) > 100
-    # NEXT WP remains at the bottom; PLAN LEFT is no longer displayed.
+    # The waypoint number and current plan remaining length have separate labels.
     assert not np.array_equal(frame[430:475, :310], baseline[430:475, :310])
     assert not np.array_equal(frame[48:130, 400:], baseline[48:130, 400:])
 

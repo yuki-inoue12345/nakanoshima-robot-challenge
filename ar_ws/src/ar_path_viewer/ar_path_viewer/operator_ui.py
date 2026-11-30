@@ -410,7 +410,8 @@ class OperatorUiRenderer:
                 cv2.rectangle(card, (10, 22), (319, 26), (65, 65, 65), -1)
                 if percent:
                     cv2.rectangle(card, (10, 22), (10 + int(309 * percent / 100), 26), COLORS["green"][0], -1)
-                next_line = next_text if mission.finished else next_text + "  " + _distance(mission.next_distance_m)
+                next_line = (next_text if mission.finished else
+                             next_text + "  |  PLAN LEFT " + _distance(mission.next_distance_m))
                 self._put(card, next_line, 10, 47, scale=0.49)
                 self._put(card, "ODOM " + _distance(mission.odom_distance_m, mission.odom_lower_bound), 10, 68, scale=0.38, max_width=190)
                 self._put(card, "TIME " + _elapsed(mission.elapsed_sec), 208, 68, scale=0.38, max_width=112)

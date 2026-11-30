@@ -199,7 +199,9 @@ Followerより先に起動した場合も1秒周期で再試行し、サービ�
 - 2番目のWaypoint候補との距離差が0.20 m以上ある
 - `through_poses`では同じgoal UUIDのfeedbackから残pose数を確認できる
 
-互換状態の`goal_generation`はNav2 goal UUIDの変更ごとに更新します。参考経路の
+互換状態の`goal_generation`はNav2 goal UUIDの変更ごとに更新します。同一Linuxホスト・
+同一bootのBridge再起動でも過去の値より進むよう、単調時計のns値を使います。Native
+Followerの世代リセットは別契約が必要なため既存のfail-closedを維持します。参考経路の
 安全終端は、照合済みの次indexから最初の`stop`、`wait_time`、`person_area`までに
 制限します。bridgeはAction client、Navigation goal、`cmd_vel` publisherを
 持ちません。

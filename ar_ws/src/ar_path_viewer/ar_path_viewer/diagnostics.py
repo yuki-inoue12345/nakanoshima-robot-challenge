@@ -553,6 +553,8 @@ class DiagnosticReporter:
                 f"{getattr(recording_writer_metrics, 'fsync_count', 0)}"
                 " recording_fsync_max_ms="
                 f"{1000.0 * float(getattr(recording_writer_metrics, 'max_fsync_duration_sec', 0.0)):.1f}"
+                " recording_directory_sync="
+                f"{getattr(recording_writer_metrics, 'directory_sync_status', 'unavailable')}"
             )
         self._emit(
             level,

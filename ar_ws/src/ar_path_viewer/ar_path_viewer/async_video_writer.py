@@ -178,6 +178,10 @@ class AsyncPacedVideoWriter:
         return int(getattr(self._paced.writer, "fsync_count", 0))
 
     @property
+    def directory_sync_status(self):
+        return getattr(self._paced.writer, "directory_sync_status", "unavailable")
+
+    @property
     def max_fsync_duration_sec(self):
         return float(getattr(
             self._paced.writer, "max_fsync_duration_sec", 0.0

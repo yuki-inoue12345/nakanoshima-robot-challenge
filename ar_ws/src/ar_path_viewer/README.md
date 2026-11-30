@@ -328,7 +328,7 @@ Followerがpause、人物探索、task wait、holding stopを明示している�
 
 参考Plannerが同じroute SHA-256とWaypoint件数に一致する実Waypoint YAMLを読み込めた場合だけ、最終Waypointまでの地図平面上の直線距離を`FINAL WP #30 DIRECT: 8.2 m`のように併記します。これはNav2の経路残長ではなく、障害物や曲がり角を含まないユークリッド距離です。route不一致、Follower状態期限切れ、AMCL/TF不良、参考Planner未起動では`FINAL WP DIRECT: --`とし、推測値を表示しません。最終Waypointが現在の検証済み`to_pose`目標になった場合だけ、`FINAL WP`には実`/plan`残長を使用します。
 
-Followerのpause・待機・人物探索、状態期限切れ、AMCL/TF不良、Path開始位置がロボットから離れすぎている場合は表示しません。route/index/goal generationが変わると直ちに旧距離を消し、その変更後に受信した新しい`/plan`まで再表示を待ちます。`NEXT WP`に併記する距離はあくまで現在の実`/plan`残長であり、次Waypointそのものまでの距離を表しません。
+Followerのpause・待機・人物探索、状態期限切れ、AMCL/TF不良、Path開始位置がロボットから離れすぎている場合は表示しません。route/index/goal generationが変わると直ちに旧距離を消し、その変更後に受信した新しい`/plan`まで再表示を待ちます。MISSION内では`NEXT WP`の番号と`PLAN LEFT`の距離を別ラベルで表示します。距離は現在の実`/plan`残長であり、次Waypointそのものまでの距離を表しません。
 
 Launcher2の旧Followerを使う場合、専用Launchの読み取り専用compatibility bridgeが
 Followerパラメータ、Nav2 goal UUID、goal変更後の`/plan`終点を選択ルートへ一意に
@@ -420,12 +420,14 @@ ROS/Nav2設定を変更せず、設定で有効になっていないレイヤー
 
 MP4はFFmpegのMPEG-4 Part 2（`mp4v`）fragmented MP4で、個別frame timestampを
 持たない固定fps形式です。約1秒ごとに初期`moov`から独立して再生できる`moof/mdat`を
-確定するため、SIGKILLや突然の電源断でも最後に確定・永続化されたfragmentまでを、原則
-1本のMP4のまま再生できます。終了後の変換・結合を前提にしません。約2秒ごとの`fsync`
-はOS page cacheへ残る時間を制限しますが、実ストレージの揮発性cacheまでは保証できず、
-電源断直前の数秒は失われ得ます。実機NUCでは起動前に`ffmpeg`の存在確認が必要です。
-映像bitrateは、再生できた2026-11-28実機録画の約3 Mbpsに合わせ、640×480と20/30fpsを
-維持します。
+確定するため、SIGKILL後も確定済みfragmentを1本のMP4のまま再生できます。
+終了後の変換・結合を前提にしません。ファイル初回同期後に既存の録画ワーカーで親
+ディレクトリを一度同期し、その後は約2秒ごとにファイル本体を`fsync`します。
+親ディレクトリ同期失敗時は録画を継続し、診断に永続化未確認を記録します。
+突然の電源断ではファイルシステムやストレージの揮発性cache、新規親ディレクトリ自身の
+永続性などに依存するため、ファイル名や全fragmentの保存を保証しません。
+実機NUCでは起動前に`ffmpeg`の存在確認が必要です。
+Viewer既定の録画bitrateは1.5 Mbps、640×480と20/30fpsを維持します。
 Viewer callbackが遅れた場合は最後に実際に描画したframeで欠けた設定fps slotを補います。
 これにより録画の再生時間が実セッションより短くなることを防ぎます。補間画像や架空経路は
 生成しません。

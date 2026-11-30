@@ -4351,6 +4351,11 @@ class ArPathViewerNode(Node):
                     "max_fsync_ms="
                     f"{1000.0 * getattr(self._writer, 'max_fsync_duration_sec', 0.0):.3f}"
                 )
+            directory_sync = getattr(self._writer, 'directory_sync_status', 'unavailable')
+            if directory_sync.startswith('failed') or directory_sync == 'pending':
+                self._log_warning(
+                    f"Recording directory durability not confirmed: {directory_sync}"
+                )
             self._writer = None
         if self._display_window is not None:
             self._display_window.close()
