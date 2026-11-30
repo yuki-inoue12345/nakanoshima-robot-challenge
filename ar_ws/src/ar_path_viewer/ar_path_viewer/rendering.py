@@ -253,13 +253,20 @@ def draw_localization_warning(
     cv2.rectangle(frame, (left, top), (left + width, top + height), accent,
                   3 if active else 1)
     cv2.rectangle(frame, (left, top), (left + 7, top + height), accent, -1)
-    title = "LOCALIZATION WARNING" if active else "RECENT LOCALIZATION WARNING"
+    unstable = active and warning.reason in (
+        "AMCL UNCERTAINTY HIGH", "AMCL POSITION JUMP", "AMCL YAW JUMP",
+        "LOCALIZATION UNSTABLE",
+    )
+    title = ("LOCALIZATION UNSTABLE" if unstable else
+             "LOCALIZATION WARNING" if active else "RECENT LOCALIZATION WARNING")
     draw_localized_label(
         frame, (left + 12, top + 3, left + width - 12, top + 30),
+        "自己位置不安定！" if unstable else
         "自己位置を確認できません" if active else "自己位置情報は復旧しました",
         title, accent, 20,
     )
     reason_japanese = (
+        "位置推定の信頼性が低下" if unstable else
         "自己位置情報の更新が遅れています"
         if "STALE" in warning.reason
         else "位置情報の正確さを確認してください"

@@ -78,6 +78,7 @@ from .guidance_stability import GuidanceStabilityGate
 from .latest_image_source import LatestImageSource
 from .ros_image_source import RosLatestImageSource
 from .log_gui import LogGui
+from .localization_loss import LocalizationLossGate
 from .localization_monitor import (
     LocalizationMonitor,
     LocalizationThresholds,
@@ -662,6 +663,9 @@ class ArPathViewerNode(Node):
         self._stop_last_age = None
         self._stop_last_stamp = None
         self._stop_last_input = 'waiting_for_odometry'
+        self._localization_loss_odom = None
+        self._localization_loss_odom_epoch = 0
+        self._localization_loss = LocalizationLossGate() if autonomous_ui else None
         self._replanning_display_gate = (
             ReplanningDisplayGate(1.0) if autonomous_ui else None
         )
@@ -1519,6 +1523,9 @@ class ArPathViewerNode(Node):
             return
         self._localization_map_epoch = epoch
         self._localization.reset_for_map()
+        loss = getattr(self, '_localization_loss', None)
+        if loss is not None:
+            loss.reset(getattr(self, '_map_data_not_before', None) or 0.0)
         warning_gate = getattr(self, '_localization_warning_gate', None)
         if warning_gate is not None:
             warning_gate.clear()
@@ -1535,11 +1542,24 @@ class ArPathViewerNode(Node):
         if not ArPathViewerNode._map_data_allowed(
                 self, ArPathViewerNode._message_stamp(message)):
             return
+        observation = None
+        now = self._ros_now_sec()
         try:
             observation = amcl_message_to_observation(message)
-            status = self._localization.observe(observation, self._ros_now_sec())
+            status = self._localization.observe(observation, now)
         except (AttributeError, TypeError, ValueError) as exc:
             status = self._localization.reject(f"invalid AMCL message: {exc}")
+        loss = getattr(self, '_localization_loss', None)
+        if loss is not None:
+            mission = ArPathViewerNode._navigation_mission_observation(self)
+            context = None if mission is None else mission[0]
+            old_loss = loss.snapshot(context, now)
+            loss.observe(context, observation, status,
+                         getattr(self, '_localization_loss_odom', None),
+                         now, self._localization.thresholds)
+            new_loss = loss.snapshot(context, now)
+            if old_loss is None and new_loss is not None:
+                self._log_warning('localization_loss_confirmed source=amcl_odom_disagreement')
         self._diagnostics.localization_update(
             status.state, status.detail, status.receive_count
         )
@@ -1700,6 +1720,8 @@ class ArPathViewerNode(Node):
             self._stop_rx_count += 1
             self._stop_last_age = age
             self._stop_last_stamp = stamp
+            previous_odom = getattr(self, '_localization_loss_odom', None)
+            self._localization_loss_odom = None
             previous = gate.candidate_since
             if str(message.header.frame_id) != self._str('rotation_odom_frame'):
                 self._stop_last_input = 'frame_mismatch'
@@ -1718,6 +1740,18 @@ class ArPathViewerNode(Node):
                     velocity.angular.z, source_stamp=stamp,
                 )
                 self._stop_last_input = 'fresh'
+                position = getattr(getattr(getattr(message, 'pose', None), 'pose', None),
+                                   'position', None)
+                if (position is not None and math.isfinite(position.x)
+                        and math.isfinite(position.y) and math.isfinite(velocity.linear.x)
+                        and math.isfinite(velocity.linear.y) and math.isfinite(velocity.angular.z)):
+                    epoch = getattr(self, '_localization_loss_odom_epoch', 0)
+                    if (previous_odom is None or not 0.0 < stamp - previous_odom[0] <= gate.stale_sec
+                            or math.hypot(position.x - previous_odom[1], position.y - previous_odom[2])
+                            > 1.5 * (stamp - previous_odom[0]) + .25):
+                        epoch += 1
+                    self._localization_loss_odom_epoch = epoch
+                    self._localization_loss_odom = (stamp, position.x, position.y, epoch)
             candidate = gate.candidate_since
             if candidate is None:
                 self._stop_candidate_distance = None
@@ -1830,6 +1864,11 @@ class ArPathViewerNode(Node):
         statuses = (token[1],) if token else ()
         if recovery:
             statuses += ('RECOVERY ACTIVE',)
+        loss = getattr(self, '_localization_loss', None)
+        if loss is not None:
+            state = loss.snapshot(context, self._ros_now_sec())
+            if state is not None and state.fresh:
+                statuses += ('LOCALIZATION LOST',)
         return token, statuses
 
     def _navigation_mission_observation(self, *, strict_stop=False):
@@ -1931,13 +1970,20 @@ class ArPathViewerNode(Node):
                             and stamp is not None and 0.0 <= now - stamp <= stop_gate.stale_sec
                             and stop_gate.is_stopped())
             episode = stop_gate.candidate_since if verified else None
-        return display_gate.update(
+        loss_gate = getattr(self, '_localization_loss', None)
+        loss = (None if loss_gate is None or handoff_evidence is not None else
+                loss_gate.related_failure(evidence, context, now))
+        display = display_gate.update(
             evidence, context, now=now,
             physically_stopped=verified and episode is not None,
-            follower_stopped=follower_stopped, excluded=excluded,
+            follower_stopped=follower_stopped,
+            excluded=excluded or (loss is not None and not loss.fresh),
             immediate=handoff_evidence is not None, stop_episode=episode,
             max_gap_sec=.75, start_window_sec=8.0,
         )
+        if display is not None and loss is not None:
+            return replace(display, reason='LOCALIZATION LOST')
+        return display
 
     def _navigation_mission_context(self):
         """Return the one fresh, actively navigating Follower goal identity."""
@@ -2009,6 +2055,22 @@ class ArPathViewerNode(Node):
 
     def _on_follower_log(self, message: Log) -> None:
         """Observe explicit navigation/Follower notices and final arrival."""
+        loss = getattr(self, '_localization_loss', None)
+        if (loss is not None and str(message.name).lstrip('/') == 'amcl'
+                and message.msg == 'initialPoseReceived' and message.level == 20):
+            stamp = float(message.stamp.sec) + 1e-9 * float(message.stamp.nanosec)
+            now = self._ros_now_sec()
+            if 0.0 <= now - stamp <= 1.5:
+                # An actual AMCL reset is a new localization attempt, not
+                # proof of recovery. Retire only its correlated abort; keep
+                # a separate confirmed controller/handoff fault intact.
+                mission = ArPathViewerNode._navigation_mission_observation(self)
+                nav = getattr(self, '_navigation_notice', None)
+                if mission is not None and nav is not None:
+                    context = mission[0]
+                    if loss.related_failure(nav.failure_snapshot(context), context, now):
+                        nav.discard_failure()
+                loss.reset(stamp)
         navigation = getattr(self, '_navigation_notice', None)
         if navigation is not None and str(message.name).lstrip('/') in (
                 'planner_server', 'controller_server', 'behavior_server', 'bt_navigator',
@@ -2025,6 +2087,16 @@ class ArPathViewerNode(Node):
                         context, _hold, view = observation
                     else:
                         view = getattr(self._waypoint_progress_gate, 'current_view', None)
+                    if loss is not None and str(message.name).lstrip('/') == 'planner_server':
+                        stamp = float(message.stamp.sec) + 1e-9 * float(message.stamp.nanosec)
+                        now = self._ros_now_sec()
+                        old_loss = loss.snapshot(context, now)
+                        loss.planner_start_outside(
+                            message.name, message.msg, message.level, stamp, now,
+                            context, self._localization.thresholds,
+                        )
+                        if old_loss is None and loss.snapshot(context, now) is not None:
+                            self._log_warning('localization_loss_confirmed source=planner_start_outside')
                     navigation.observe(
                         message.name, message.msg, getattr(message, 'level', 0),
                         float(message.stamp.sec) + 1e-9 * float(message.stamp.nanosec),
@@ -3147,6 +3219,8 @@ class ArPathViewerNode(Node):
                               else ArPathViewerNode._elevator_status_for_frame(self))
             navigation_token, navigation_statuses = ArPathViewerNode._navigation_status_for_frame(self)
             early_statuses += navigation_statuses
+            if 'LOCALIZATION LOST' in navigation_statuses:
+                localization_warning = None  # authoritative loss banner
             render_started_monotonic = time.monotonic()
             frame = render_frame(
                 image, [], state, detail=detail,
@@ -4438,6 +4512,7 @@ class ArPathViewerNode(Node):
                 localization_notice = localization_gate.update(bool(
                     localization is not None and localization.stable
                     and localization_warning is None
+                    and 'LOCALIZATION LOST' not in navigation_statuses
                     and not getattr(self, '_map_transition_pending', False)
                 ))
                 if localization_notice is not None:
@@ -4457,6 +4532,11 @@ class ArPathViewerNode(Node):
                     or 'WP SKIPPED' in navigation_statuses
                 ),
             )
+            if 'LOCALIZATION LOST' in navigation_statuses:
+                # The generic localization warning would otherwise obscure
+                # the more specific banner and the large loss card forever.
+                # Its diagnostics and all geometry gates are unchanged.
+                localization_warning = None
             if navigation_failure_display is not None:
                 # If danger/localization has priority over the central card,
                 # retain a fault banner instead of silently hiding its reason.
@@ -4541,6 +4621,8 @@ class ArPathViewerNode(Node):
                     reason = "横断歩道待機中"
                 elif not person_search_active and navigation_status == "UPDATING ROUTE":
                     reason = "経路更新中"
+                elif 'LOCALIZATION LOST' in navigation_statuses:
+                    reason = '自己位置ロスト'
                 elif navigation_failure_display is not None:
                     reason = {
                         'PLANNER FAILED': '経路生成失敗後',
