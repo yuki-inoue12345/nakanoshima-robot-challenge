@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Offline, size-targeted H.264 copy of a finished Koko Navi video (Linux)."""
+import argparse
+import ctypes
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from fractions import Fraction
+
+
+def inherited_locks():
+    """Keep the session locks alive in encoder/decoder children."""
+    value = os.environ.get("KOKO_ANALYSIS_LOCK_FDS", "")
+    return tuple(int(fd) for fd in value.split(",") if fd)
+
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+class PermanentFailure(RuntimeError):
+    """An unchanged input or policy cannot be retried automatically."""
+
+
+def parent_death_guard():
+    """Kill each direct FFmpeg/ffprobe child if the compressor dies."""
+    parent = os.getpid()
+
+    def arm():
+        if _LIBC.prctl(1, int(signal.SIGKILL), 0, 0, 0) != 0 or os.getppid() != parent:
+            os._exit(125)
+    return arm
+
+
+def probe(path):
+    result = subprocess.run([
+        'ffprobe', '-v', 'error', '-count_frames', '-show_streams',
+        '-show_format', '-of', 'json', str(path),
+    ], check=True, capture_output=True, text=True, pass_fds=inherited_locks(),
+       preexec_fn=parent_death_guard())
+    if result.stderr.strip():
+        raise RuntimeError('ffprobe decode error: ' + result.stderr[:1000])
+    data = json.loads(result.stdout)
+    streams = data['streams']
+    if len(streams) != 1 or streams[0]['codec_type'] != 'video':
+        raise RuntimeError('Expected a video-only Koko Navi recording; no tracks will be discarded.')
+    video = streams[0]
+    duration = float(video.get('duration') or data['format']['duration'])
+    frames = int(video['nb_read_frames'])
+    fps = Fraction(video['avg_frame_rate'])
+    if not math.isfinite(duration) or duration <= 0 or frames <= 0 or fps <= 0:
+        raise RuntimeError('Invalid video metadata.')
+    return {'duration': duration, 'frames': frames, 'fps': fps,
+            'width': video['width'], 'height': video['height'],
+            'codec': video['codec_name']}
+
+
+def signature(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def ffmpeg(args):
+    subprocess.run(['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'info', '-stats', '-stats_period', '2',
+                    '-xerror', *args], check=True, pass_fds=inherited_locks(),
+                   preexec_fn=parent_death_guard())
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('source', type=Path)
+    ap.add_argument('--target-mb', type=int, default=180,
+                    help='Maximum decimal MB for the analysis copy (default: 180).')
+    ap.add_argument('--max-kbps', type=int, default=400)
+    ap.add_argument('--min-kbps', type=int, default=250,
+                    help='Refuse rather than automatically drop below this quality floor.')
+    ap.add_argument('--replace-original', action='store_true',
+                    help='Delete source only after verified, durable publication.')
+    ap.add_argument('--expected-frames', type=int)
+    args = ap.parse_args()
+    if args.replace_original and (not args.expected_frames or args.expected_frames <= 0):
+        ap.error('Replacement requires the finalizer frame count.')
+    if not 1 <= args.target_mb <= 10000 or not 1 <= args.min_kbps <= args.max_kbps <= 20000:
+        ap.error('Invalid size/bitrate settings.')
+    for exe in ('ffmpeg', 'ffprobe'):
+        if not shutil.which(exe):
+            raise RuntimeError(f'Missing {exe}')
+    if args.source.is_symlink():
+        raise RuntimeError('Refusing a symlink source.')
+    src = args.source.resolve(strict=True)
+    if not src.is_file() or src.suffix.lower() != '.mp4':
+        raise RuntimeError('Select a finished .mp4 recording.')
+    out = src.with_name(f'{src.stem}_analysis_{args.target_mb}MB.mp4')
+    if out.exists() or out.is_symlink():
+        raise PermanentFailure(f'Output already exists: {out}')
+    old = signature(src)
+    os.nice(10)
+    print(f'SOURCE={src}\nSOURCE_SIZE_MB={src.stat().st_size/1_000_000:.3f}', flush=True)
+    print('STEP 1/4: Checking every source frame (long recordings take time).', flush=True)
+    meta = probe(src)
+    print('Source frame check complete.', flush=True)
+    if args.expected_frames is not None and meta['frames'] != args.expected_frames:
+        raise PermanentFailure('Source frame count differs from recorder finalization.')
+    cap = args.target_mb * 1_000_000
+    rate = min(args.max_kbps, math.floor(cap * 8 * 0.95 / meta['duration'] / 1000))
+    if rate < args.min_kbps:
+        raise PermanentFailure(f'Target needs {rate} kbps, below floor {args.min_kbps}; increase target size.')
+    if shutil.disk_usage(src.parent).free < cap + 1_000_000_000:
+        raise RuntimeError('Need target size plus 1 GB of workspace free.')
+    print(f'SOURCE={src}\nDURATION={meta["duration"]:.3f}s FRAMES={meta["frames"]} FPS={meta["fps"]}\nTARGET_RATE={rate} kbps', flush=True)
+    with tempfile.TemporaryDirectory(prefix='.koko_analysis_', dir=src.parent) as d:
+        work = Path(d)
+        tmp = work / 'analysis.mp4'
+        for attempt in range(2):
+            common = ['-i', str(src), '-map', '0:v:0', '-an', '-c:v', 'libx264',
+                      '-preset', 'medium', '-pix_fmt', 'yuv420p', '-b:v', f'{rate}k',
+                      '-threads', '2', '-fps_mode', 'passthrough', '-passlogfile', str(work/'pass')]
+            print(f'STEP 2/4: PASS 1/2 (encoding analysis), attempt={attempt+1}', flush=True)
+            ffmpeg([*common, '-pass', '1', '-f', 'null', '/dev/null'])
+            print('STEP 3/4: PASS 2/2 (encoding output)', flush=True)
+            ffmpeg([*common, '-pass', '2', '-movflags', '+faststart', str(tmp)])
+            print('STEP 4/4: VERIFY (checking every output frame)', flush=True)
+            new = probe(tmp)
+            if new['codec'] != 'h264' or any(new[k] != meta[k] for k in ('width', 'height', 'frames')):
+                raise RuntimeError('Output codec, resolution or frame count mismatch.')
+            if abs(float(new['fps']/meta['fps'])-1) > 0.001 or abs(new['duration']-meta['duration']) > 0.15:
+                raise RuntimeError('Output FPS or duration mismatch.')
+            if tmp.stat().st_size <= cap:
+                break
+            new_rate = min(rate - 1, int(rate * cap / tmp.stat().st_size * 0.90))
+            if attempt or new_rate < args.min_kbps:
+                raise PermanentFailure('Output exceeds size cap; no final output published.')
+            print(f'Capacity retry: {rate} -> {new_rate} kbps', flush=True)
+            rate = new_rate
+            tmp.unlink()
+        if args.replace_original and tmp.stat().st_size >= old[2]:
+            raise PermanentFailure('Output is not smaller; original retained.')
+        if signature(src) != old:
+            raise RuntimeError('Source changed during compression; no final output published.')
+        with tmp.open('rb') as f:
+            os.fsync(f.fileno())
+        # Same filesystem; atomically publish without replacing an existing file.
+        os.link(tmp, out)
+        sync_directory(src.parent)
+        if args.replace_original:
+            # Never delete before the output inode and directory entry are durable.
+            # A cancellation or power failure before this point preserves the source.
+            if signature(src) != old or src.is_symlink():
+                raise RuntimeError('Source changed before deletion; both files retained.')
+            src.unlink()
+            sync_directory(src.parent)
+    print(f'OUTPUT={out}\nSIZE_MB={out.stat().st_size/1_000_000:.3f}\n'
+          f'ORIGINAL_RETAINED={str(not args.replace_original).lower()}\nPASS', flush=True)
+
+
+
+class CompressionCancelled(Exception):
+    """Unwind subprocess.run through its kill-and-wait exception path."""
+
+
+def interrupted(signum, frame):
+    """Unwind temporary output on a controlled cancellation."""
+    raise CompressionCancelled
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        main()
+    except (KeyboardInterrupt, CompressionCancelled):
+        print('CANCELLED: source or verified published output retained', file=sys.stderr)
+        sys.exit(130)
+    except PermanentFailure as exc:
+        print(f'PERMANENT: {exc}', file=sys.stderr)
+        sys.exit(2)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        sys.exit(1)

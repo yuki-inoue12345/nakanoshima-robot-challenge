@@ -396,3 +396,63 @@ Phase 2 still requires the same waypoint file on both processes. The file hash
 prevents accidental cross-route results. The existing Follower does not reload
 routes at runtime; changing routes means starting a new Follower whose hash
 invalidates the previous reference path.
+
+### Desktop post-recording analysis compression
+
+The managed `ココちゃんナビ.desktop` entry wraps the unchanged mode selector in
+`run_kokochan_navi_desktop_session`. Both modes use one unique `session_*`
+subdirectory under `KOKO_NAVI_OUTPUT_DIR` (default `~/ar_navigation_project/outputs`)
+for their original video and logs. Old unqueued recordings are not modified.
+Only a successful runner exit, a matching `verified=True` finalization log
+and a completion event for the latest route/mapping session can queue a new
+recording. A map change or mission restart invalidates an earlier completion.
+Cancelled selectors and incomplete runs do not start a worker, even for old jobs.
+Queued sessions survive normal restarts; the worker runs after a completed
+desktop session, not at OS boot. Incomplete recordings remain untouched.
+
+The worker is detached, single-instance, and takes the existing shared-camera
+and autonomous AR startup locks nonblocking. A new desktop start takes priority:
+the worker cancels its dedicated compressor process group, releases the locks,
+and defers the recording. Startup waits at most 12 seconds for cancellation,
+not for compression; it refuses to proceed if the worker still owns its lock.
+Compression restarts from the beginning at the next normal shutdown. Existing
+camera/AR locks are inherited by the encoding and probing subprocesses. Linux
+parent-death signals stop the compressor if the worker dies, and kill the
+encoder/probe if the compressor dies, including SIGKILL. The worker cancels
+the dedicated group before reaping its leader, even when the leader has exited. Direct legacy
+launches are not auto-cancel requests and may be refused by the existing locks.
+Completion events establish that the observed mission/mapping session ended,
+not that external teleoperation or independent robot-control processes stopped.
+Do not start independent motion while post-processing; the desktop lock
+interlocks normal Koko Navi starts, not external tools.
+
+The offline two-pass H.264 profile uses a 400 kbps maximum, 250 kbps minimum,
+180 decimal MB cap, 5% muxing allowance, two encoder threads and lower CPU
+priority. The worker checks the original frame count against the recorder's
+finalizer and checks all decoded frames, FPS, duration, dimensions, codec and
+size before publishing. If the size cap is exceeded, one lower-rate retry is
+allowed without going below the quality floor. Unsuccessful jobs can be retried after the next completed session, with at most
+three attempts persisted before spawning. A normal desktop-request cancellation
+does not consume an attempt. Known permanent errors and exhausted/ambiguous jobs
+are recorded as `.analysis-failed`; the worker skips them. Long recordings below
+the quality floor, corrupted inputs, insufficient space or ambiguous files remain
+on disk for review.
+
+Only if the new file is smaller, verified, fsynced and atomically linked into
+its final name, and the directory has been fsynced, can the worker unlink the
+unchanged source. The directory is synced again after unlink. This is lossy
+compression: the original quality cannot be recovered after replacement. Logs
+are never deleted. Cancellation before the commit point retains the original;
+a failure/interruption after durable publication may retain both files or the
+verified compressed file alone. Existing output names are never overwritten;
+ambiguous two-file sessions require manual review. Physical power-loss behavior
+still depends on the storage device. SIGKILL may leave hidden temporary files.
+
+`KOKO_NAVI_AUTO_ANALYSIS=0` opts out for a desktop session but still gives startup
+priority over an existing worker. To retry a reviewed failed job, run
+`run_kokochan_navi_desktop_session --retry-failed session_NAME` to reset the
+retry count without starting encoding. To drain pending jobs while explicitly
+idle, run `run_kokochan_navi_desktop_session --compress-pending` from the source
+scripts directory. Direct `compress_kokochan_analysis VIDEO` makes a verified copy and
+retains the original by default; do this only when no experiment is running.
+The queue log is `analysis_queue.log` and each attempt has an `.analysis.log`.

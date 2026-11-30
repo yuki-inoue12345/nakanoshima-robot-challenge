@@ -20,6 +20,7 @@ if [[ -z "${repository}" || ! -d "${repository}/.git" ]]; then
     done
 fi
 selector="${repository}/camera_v8/development_20261123/select_kokochan_navi_mode.sh"
+session_runner="${repository}/ar_ws/src/ar_reference_planner/scripts/run_kokochan_navi_desktop_session"
 
 if [[ "${1:-}" == "--restore" ]]; then
     latest="$(find "${desktop_dir}" -maxdepth 1 -type f \
@@ -37,6 +38,10 @@ fi
 
 if [[ ! -x "${selector}" ]]; then
     echo "Mode selector is not executable: ${selector}" >&2
+    exit 2
+fi
+if [[ ! -x "${session_runner}" ]]; then
+    echo "Desktop session runner is not executable: ${session_runner}" >&2
     exit 2
 fi
 mkdir -p "${desktop_dir}"
@@ -70,7 +75,7 @@ Type=Application
 Name=ココちゃんナビ
 Icon=org.gnome.Maps
 Comment=使用するモードを選んでココちゃんナビを起動
-Exec=${selector}
+Exec="${session_runner}"
 Path=${repository}
 Terminal=${terminal}
 StartupNotify=false
@@ -85,6 +90,7 @@ if command -v gio >/dev/null 2>&1; then
 fi
 echo "Installed ${destination}"
 echo "Mode selector: ${selector}"
+echo "Desktop session runner: ${session_runner}"
 echo "Working directory: ${repository}"
 echo "Dialog backend: $(command -v zenity >/dev/null 2>&1 && echo zenity || echo terminal-fallback)"
 echo "Restore: ${script_dir}/install_kokochan_navi_desktop --restore"

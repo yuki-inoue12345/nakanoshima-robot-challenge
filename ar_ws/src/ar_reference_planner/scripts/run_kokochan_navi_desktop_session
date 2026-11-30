@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""Run the existing mode selector, then compress only its finalized recording."""
+import contextlib
+import ctypes
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+@contextlib.contextmanager
+def exclusive_lock(path):
+    """Acquire the same Linux flock used by the existing AR/camera runners."""
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise RuntimeError(f'Unexpected lock file: {path}')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def notify(message):
+    """Report status without making notifications a startup dependency."""
+    print(message, flush=True)
+    if os.environ.get('DISPLAY') and shutil.which('notify-send'):
+        try:
+            subprocess.run(['notify-send', 'ココちゃんナビ', message],
+                           timeout=3, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def finalized_video(session):
+    """Select one current recording with explicit successful finalization."""
+    videos = [p for p in session.glob('*.mp4') if not p.is_symlink() and p.is_file()]
+    if len(videos) != 1:
+        return None
+    video = videos[0]
+    if not re.fullmatch(r'kokochan_(navi|mapping)_\d{8}_\d{6}(?:_\d+fps)?(?:_\d+)?',
+                        video.stem):
+        return None
+    log = video.with_suffix('.log')
+    if not log.is_file() or log.is_symlink():
+        return None
+    # The successful finalization record must come from this exact session.
+    # Seek only the tail; the finalizer logs before closing the session log.
+    with log.open('rb') as stream:
+        stream.seek(max(0, log.stat().st_size - 65536))
+        tail = stream.read().decode('utf-8', errors='replace')
+    marker = re.findall(r'Video writer shutdown status: ([^\r\n]*)', tail)
+    if not marker or not re.match(
+        r'finalized backend=\S+ verified=True frames=[1-9]\d*\b', marker[-1]
+    ):
+        return None
+    return video
+
+
+def completed_session(video):
+    """Require the latest mission/mapping epoch to finish before finalization."""
+    complete = False
+    active = False
+    final = False
+    mapping = video.name.startswith('kokochan_mapping_')
+    with video.with_suffix('.log').open(encoding='utf-8', errors='replace') as log:
+        for line in log:
+            # Only recorder INFO/WARNING events, not arbitrary diagnostics.
+            event = re.sub(r'^\S+ \[INFO\] |^\S+ \[WARNING\] ', '', line).strip()
+            if mapping:
+                if event == 'manual_mapping_session_started':
+                    active, complete, final = True, False, False
+                elif event.startswith('manual_mapping_session_ended ') and active:
+                    active, complete = False, True
+            else:
+                if event.startswith(('autonomous_odom_session_started ',
+                                     'viewer_map_generation_invalidated ')):
+                    active, complete, final = True, False, False
+                elif event.startswith('route_completion_latched ') and active:
+                    active, complete = False, True
+            if event.startswith('Video writer shutdown status: '):
+                final = complete and bool(re.match(
+                    r'Video writer shutdown status: finalized backend=\S+ verified=True frames=[1-9]\d*\b',
+                    event))
+    return complete and final
+
+
+# These two scripts run as single-threaded Linux processes. The child arms
+# PR_SET_PDEATHSIG before exec and checks the expected parent for the fork race.
+_LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def parent_death_guard(parent, sig):
+    """Do not allow an owned subprocess to outlive its parent, even on SIGKILL."""
+    def arm():
+        if _LIBC.prctl(1, int(sig), 0, 0, 0) != 0 or os.getppid() != parent:
+            os._exit(125)
+    return arm
+
+
+def child_exited(proc):
+    """Observe exit without reaping the group leader or releasing its PID."""
+    if proc.returncode is not None:
+        return True
+    return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def stop_group(proc):
+    """Cancel the whole owned group, including children of an exited leader."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 2
+    while not child_exited(proc) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    # Send KILL before reaping the leader: its PID cannot be recycled while
+    # the worker owns the unreaped child. TERM may have been ignored by a child.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return proc.wait(timeout=5)
+
+
+def finalized_frames(video):
+    """Read the writer's final frame count from the same session log."""
+    with video.with_suffix('.log').open('rb') as stream:
+        stream.seek(max(0, stream.seek(0, os.SEEK_END) - 65536))
+        tail = stream.read().decode('utf-8', errors='replace')
+    return int(re.findall(r'Video writer shutdown status: finalized backend=\S+ verified=True frames=([1-9]\d*)\b', tail)[-1])
+
+
+def pending_request(lock):
+    """A desktop startup/active session has priority over compression."""
+    try:
+        with exclusive_lock(lock):
+            return False
+    except BlockingIOError:
+        return True
+
+
+def compress(video, compressor, fds, desktop_lock):
+    """Cancel only our encoder when a new desktop session requests startup."""
+    log_path = video.with_suffix('.analysis.log')
+    env = dict(os.environ, KOKO_ANALYSIS_LOCK_FDS=','.join(map(str, fds)))
+    proc = None
+    try:
+        with log_path.open('a', encoding='utf-8') as log:
+            log.write(f'\nATTEMPT {datetime.datetime.now().isoformat()}\n')
+            log.flush()
+            proc = subprocess.Popen(
+                [sys.executable, '-u', str(compressor), str(video), '--target-mb', '180',
+                 '--replace-original', '--expected-frames', str(finalized_frames(video))],
+                env=env, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True, pass_fds=fds,
+                preexec_fn=parent_death_guard(os.getpid(), signal.SIGKILL),
+            )
+            while not child_exited(proc):
+                if pending_request(desktop_lock):
+                    stop_group(proc)
+                    proc = None
+                    log.write('DEFERRED: new desktop run requested\n')
+                    return 'deferred'
+                time.sleep(0.1)
+            rc = stop_group(proc)
+            proc = None
+            if rc == 0:
+                notify(f'分析用動画作成完了: {video.stem}_analysis_180MB.mp4')
+                return 'done'
+            notify(f'圧縮未完了。元動画または検証済み動画を保持: {log_path.name}')
+            return 'permanent' if rc == 2 else 'failed'
+    finally:
+        if proc is not None:
+            stop_group(proc)
+
+
+def interrupt(signum, frame):
+    """Cancel post-run encoding on an ordinary termination signal."""
+    raise KeyboardInterrupt
+
+
+def paths():
+    """Return the existing camera/AR locks and desktop coordination locks."""
+    runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or '/tmp')
+    return (runtime / f'kokochan-navi-desktop-{os.getuid()}.lock',
+            runtime / f'kokochan-analysis-worker-{os.getuid()}.lock',
+            runtime / f'kokochan-v8-camera-{os.getuid()}.lock',
+            runtime / 'kokochan_navi_launcher2.lock')
+
+
+def output_root():
+    return Path(os.environ.get('KOKO_NAVI_OUTPUT_DIR') or
+                str(Path.home() / 'ar_navigation_project/outputs')).expanduser().resolve()
+
+
+MAX_ATTEMPTS = 3
+
+
+def write_marker(path, data):
+    """Publish a durable queue state without truncating the previous state."""
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                     prefix='.analysis-state-', delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f, ensure_ascii=False)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+            sync_directory(path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_marker(marker):
+    raw = marker.read_text(encoding='utf-8').strip()
+    if not raw.startswith('{'):
+        # Compatibility with the previous, not-yet-deployed pending format.
+        return {'video': raw, 'attempts': 0, 'last_reason': ''}
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or not isinstance(data.get('video'), str)
+            or type(data.get('attempts')) is not int or data['attempts'] < 0):
+        raise ValueError('Invalid queue marker')
+    return data
+
+
+def queue_note(root, message):
+    print(message, flush=True)
+    with (root / 'analysis_queue.log').open('a', encoding='utf-8') as log:
+        log.write(f'{datetime.datetime.now().isoformat()} {message}\n')
+
+
+def fail_marker(marker, data, reason, permanent=False):
+    data['last_reason'] = reason
+    write_marker(marker, data)
+    if permanent or data['attempts'] >= MAX_ATTEMPTS:
+        failed = marker.with_name('.analysis-failed')
+        if failed.exists() or failed.is_symlink():
+            raise RuntimeError('Existing failed marker; manual review required')
+        os.rename(marker, failed)
+        sync_directory(marker.parent)
+        queue_note(output_root(), f'FAILED {marker.parent.name}: {reason}')
+    else:
+        queue_note(output_root(), f'RETRY {marker.parent.name}: {reason}')
+
+
+def retry_failed(name):
+    """Requeue one reviewed session without starting an encoder."""
+    if not re.fullmatch(r'session_[A-Za-z0-9_]+', name):
+        raise ValueError('Specify one session directory name')
+    desktop_lock, worker_lock, camera_lock, ar_lock = paths()
+    with exclusive_lock(desktop_lock):
+        wait_for_worker(worker_lock)
+        with exclusive_lock(worker_lock), exclusive_lock(camera_lock), exclusive_lock(ar_lock):
+            session = output_root() / name
+            failed, pending = session / '.analysis-failed', session / '.analysis-pending'
+            if (session.is_symlink() or failed.is_symlink() or not failed.is_file()
+                    or pending.exists() or pending.is_symlink()):
+                raise ValueError('No unambiguous failed marker')
+            video = finalized_video(session)
+            data = read_marker(failed)
+            if video is None or video.name != data['video'] or not completed_session(video):
+                raise ValueError('Recording requires manual review; not requeued')
+            write_marker(failed, {'video': video.name, 'attempts': 0, 'last_reason': ''})
+            os.rename(failed, pending)
+            sync_directory(session)
+            queue_note(output_root(), f'MANUAL REQUEUE {name}')
+    return 0
+
+
+def drain(repository):
+    """Process only explicitly queued, completed desktop recordings."""
+    desktop_lock, worker_lock, camera_lock, ar_lock = paths()
+    compressor = repository / 'ar_ws/src/ar_reference_planner/scripts/compress_kokochan_analysis'
+    root = output_root()
+    try:
+        with exclusive_lock(worker_lock) as worker_fd:
+            if pending_request(desktop_lock):
+                return 0
+            with exclusive_lock(camera_lock) as camera_fd, exclusive_lock(ar_lock) as ar_fd:
+                for session in sorted(root.glob('session_*')):
+                    if pending_request(desktop_lock):
+                        break
+                    if session.is_symlink() or not session.is_dir():
+                        continue
+                    marker = session / '.analysis-pending'
+                    if marker.is_symlink() or not marker.is_file():
+                        continue
+                    try:
+                        data = read_marker(marker)
+                    except (OSError, ValueError) as exc:
+                        queue_note(root, f'INVALID MARKER {session.name}: {exc}')
+                        # Preserve invalid contents for manual review; no encoding.
+                        failed = marker.with_name('.analysis-failed')
+                        if not failed.exists() and not failed.is_symlink():
+                            os.rename(marker, failed)
+                            sync_directory(session)
+                        continue
+                    try:
+                        if data['attempts'] >= MAX_ATTEMPTS:
+                            fail_marker(marker, data, 'retry limit reached', permanent=True)
+                            continue
+                        video = finalized_video(session)
+                        if (video is None or video.name != data['video']
+                                or not completed_session(video)):
+                            fail_marker(marker, data, 'ambiguous or incomplete session', permanent=True)
+                            continue
+                        # Persist the attempt before spawning, so repeated crashes
+                        # cannot create an unlimited retry loop. Normal deferral
+                        # does not consume the retry budget.
+                        data['attempts'] += 1
+                        write_marker(marker, data)
+                        result = compress(video, compressor,
+                                          (worker_fd, camera_fd, ar_fd), desktop_lock)
+                        if result == 'deferred':
+                            data['attempts'] -= 1
+                            data['last_reason'] = 'new desktop run requested'
+                            write_marker(marker, data)
+                            break
+                        if result == 'done':
+                            marker.unlink()
+                            sync_directory(session)
+                        else:
+                            fail_marker(marker, data, f'{result}; see {video.stem}.analysis.log',
+                                        permanent=result == 'permanent')
+                    except (OSError, ValueError, RuntimeError, IndexError) as exc:
+                        queue_note(root, f'ERROR {session.name}: {exc}')
+    except BlockingIOError:
+        pass  # Existing worker or real camera/AR session wins.
+    return 0
+
+
+def wait_for_worker(worker_lock):
+    """Wait only for cancellation, not for a full transcode."""
+    deadline = time.monotonic() + 12
+    while True:
+        try:
+            with exclusive_lock(worker_lock):
+                return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('圧縮処理の停止を確認できません。再度起動してください。')
+            time.sleep(0.1)
+
+
+def launch_worker(root):
+    """Detach one queue worker; no lock or GUI session is inherited."""
+    with (root / 'analysis_queue.log').open('a', encoding='utf-8') as log:
+        subprocess.Popen([sys.executable, '-u', str(Path(__file__).resolve()), '--compress-pending'],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                         start_new_session=True, close_fds=True)
+
+
+def run_session(repository, args):
+    """Preserve the existing selector and give normal startup priority."""
+    selector = repository / 'camera_v8/development_20261123/select_kokochan_navi_mode.sh'
+    enabled = os.environ.get('KOKO_NAVI_AUTO_ANALYSIS', '1')
+    if enabled not in ('0', '1'):
+        raise ValueError('KOKO_NAVI_AUTO_ANALYSIS must be 0 or 1')
+    if '--dry-run' in args or '--help' in args or '-h' in args:
+        return subprocess.call([str(selector), *args])
+    if args == ['--compress-pending']:
+        return drain(repository)
+    if len(args) == 2 and args[0] == '--retry-failed':
+        return retry_failed(args[1])
+    desktop_lock, worker_lock, _, _ = paths()
+    root = output_root()
+    queued = False
+    with exclusive_lock(desktop_lock):
+        wait_for_worker(worker_lock)
+        if enabled == '0':
+            return subprocess.call([str(selector), *args])
+        root.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        session = Path(tempfile.mkdtemp(prefix=f'session_{stamp}_', dir=root))
+        env = dict(os.environ, KOKO_NAVI_OUTPUT_DIR=str(session))
+        print(f'SESSION_OUTPUT={session}', flush=True)
+        try:
+            rc = subprocess.call([str(selector), *args], env=env)
+            if rc == 0:
+                video = finalized_video(session)
+                if video is not None and completed_session(video):
+                    write_marker(session / '.analysis-pending',
+                                 {'video': video.name, 'attempts': 0, 'last_reason': ''})
+                    queued = True
+                elif any(session.glob('*.mp4')):
+                    notify('完走／マッピング終了と録画確定を確認できないため元動画を保持。')
+            else:
+                notify('ナビが正常終了しなかったため新しい動画は圧縮しません。')
+        finally:
+            try:
+                session.rmdir()
+            except OSError:
+                pass
+    # A cancelled selector or an incomplete run must not start old jobs.
+    if queued:
+        try:
+            launch_worker(root)
+        except OSError as exc:
+            notify(f'圧縮起動失敗。次回に再処理: {exc}')
+    return rc
+
+
+def main():
+    """Resolve repository from the source entry installed on the desktop."""
+    repository = Path(__file__).resolve().parents[4]
+    try:
+        if sys.argv[1:] == ['--compress-pending']:
+            signal.signal(signal.SIGTERM, interrupt)
+        return run_session(repository, sys.argv[1:])
+    except (OSError, RuntimeError, ValueError) as exc:
+        notify(f'起動できません。別のナビ・圧縮処理が動作中か確認してください: {exc}')
+        return 3
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())

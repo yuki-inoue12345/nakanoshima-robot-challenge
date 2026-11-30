@@ -574,7 +574,9 @@ def test_desktop_installer_backs_up_and_restores(tmp_path):
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     installed = destination.read_text(encoding='utf-8')
-    assert 'select_kokochan_navi_mode.sh' in installed
+    assert 'run_kokochan_navi_desktop_session' in installed
+    session_runner = package / 'scripts' / 'run_kokochan_navi_desktop_session'
+    assert 'select_kokochan_navi_mode.sh' in session_runner.read_text(encoding='utf-8')
     assert 'Path=' in installed
     assert '使用するモードを選んで' in installed
     assert 'Launcher2とは独立' not in installed
