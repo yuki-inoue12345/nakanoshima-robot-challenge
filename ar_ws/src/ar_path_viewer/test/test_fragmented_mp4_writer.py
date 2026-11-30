@@ -47,11 +47,12 @@ def _decode_all(path: Path) -> None:
 
 @requires_ffmpeg
 @pytest.mark.parametrize("fps", (20.0, 30.0))
-def test_fragmented_mp4_normal_release_is_playable_and_idempotent(tmp_path, fps):
+@pytest.mark.parametrize("bitrate", (1500000, 3000000))
+def test_fragmented_mp4_normal_release_is_playable_and_idempotent(tmp_path, fps, bitrate):
     destination = tmp_path / f"normal_{int(fps)}fps.mp4"
     sink = FragmentedMp4Writer(
         destination, fps, (64, 48), fragment_duration_sec=0.5,
-        fsync_interval_sec=0.25,
+        fsync_interval_sec=0.25, bitrate_bps=bitrate,
     )
     writer = AsyncPacedVideoWriter(sink, fps)
     started = time.monotonic()
@@ -81,7 +82,8 @@ def test_fragmented_mp4_normal_release_is_playable_and_idempotent(tmp_path, fps)
 
 
 @requires_ffmpeg
-def test_sigkill_of_viewer_and_encoder_keeps_completed_fragments_playable(tmp_path):
+@pytest.mark.parametrize("bitrate", (1500000, 3000000))
+def test_sigkill_of_viewer_and_encoder_keeps_completed_fragments_playable(tmp_path, bitrate):
     """No Python finally/release and no FFmpeg trailer may run in this test."""
     destination = tmp_path / "sigkill.mp4"
     helper = tmp_path / "abrupt_writer.py"
@@ -92,8 +94,9 @@ import numpy as np
 from ar_path_viewer.fragmented_mp4_writer import FragmentedMp4Writer
 sink = FragmentedMp4Writer(sys.argv[1], 30.0, (160, 120),
                            fragment_duration_sec=1.0,
-                           fsync_interval_sec=0.5)
-print(f'READY {sink.process_pid}', flush=True)
+                           fsync_interval_sec=0.5,
+                           bitrate_bps=int(sys.argv[2]))
+print(f'READY {sink.process_pid} {sink.bitrate_bps}', flush=True)
 started = time.monotonic()
 index = 0
 while True:
@@ -105,7 +108,7 @@ while True:
         encoding="utf-8",
     )
     process = subprocess.Popen(
-        [sys.executable, str(helper), str(destination)],
+        [sys.executable, str(helper), str(destination), str(bitrate)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -113,7 +116,9 @@ while True:
     )
     ready = process.stdout.readline().strip()
     assert ready.startswith("READY ")
-    encoder_pid = int(ready.split()[1])
+    _, pid_text, bitrate_text = ready.split()
+    assert int(bitrate_text) == bitrate
+    encoder_pid = int(pid_text)
     time.sleep(3.4)
     encoder_group = os.getpgid(encoder_pid)
     os.killpg(process.pid, signal.SIGKILL)

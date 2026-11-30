@@ -1967,14 +1967,15 @@ def test_shutdown_uses_try_shutdown(monkeypatch):
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg unavailable")
-def test_viewer_recording_factory_uses_fragmented_mp4_and_logs_contract(tmp_path):
+@pytest.mark.parametrize('bitrate', (1500000, 3000000))
+def test_viewer_recording_factory_uses_fragmented_mp4_and_logs_contract(tmp_path, bitrate):
     values = {
         "recording_backend": "fragmented_mp4",
         "recording_ffmpeg_binary": "ffmpeg",
         "recording_fragment_duration_sec": 0.5,
         "recording_fsync_interval_sec": 0.25,
         "recording_shutdown_timeout_sec": 3.0,
-        "recording_mpeg4_bitrate_bps": 3000000,
+        "recording_mpeg4_bitrate_bps": bitrate,
     }
     records = []
     fake = SimpleNamespace(
@@ -1997,6 +1998,7 @@ def test_viewer_recording_factory_uses_fragmented_mp4_and_logs_contract(tmp_path
     assert writer.finalized
     assert any(
         level == "info" and "backend=ffmpeg_fragmented_mp4" in message
+        and f"bitrate_bps={bitrate}" in message
         for level, message in records
     )
     capture = cv2.VideoCapture(str(destination))
@@ -2135,3 +2137,73 @@ def test_person_search_ui_uses_dedicated_actual_worker_topic_state():
     )
     assert fake._person_search_active is True
     assert messages == ['person_search_ui active=true']
+
+
+@pytest.mark.parametrize('sync_wait', (False, True))
+def test_measured_stop_reaches_recorded_pixels_even_without_image_tf(sync_wait):
+    from ar_path_viewer.operator_ui import OperatorUiRenderer, StopMotionGate
+
+    clock = [100.0]
+    fake = make_viewer(clock=lambda: clock[0])
+    fake._operation_mode = 'autonomous'
+    fake._stop_motion_gate = StopMotionGate(clock=lambda: clock[0])
+    fake._stop_observation_lock = threading.RLock()
+    fake._stop_rx_count = fake._stop_fresh_count = 0
+    fake._stop_last_age = fake._stop_last_stamp = None
+    fake._stop_last_input = 'waiting_for_odometry'
+    fake._str = lambda name: 'robot/odom' if name == 'rotation_odom_frame' else 'map'
+    fake._ros_now_sec = lambda: clock[0]
+    viewer_node.ArPathViewerNode._on_reference_follower_state(
+        fake, reference_follower_message(stamp=clock[0])
+    )
+    assert fake._mission_started_monotonic is not None
+    for stamp, x in ((99.7, 0.0), (99.8, 0.1), (99.9, 0.2)):
+        fake._session_distance_meter.observe(x, 0.0, stamp)
+    if sync_wait:
+        fake._image_source.frame_timestamp_monotonic = None
+        fake._image_source.frame_timestamp_kind = ''
+        fake._image_input_kind = 'camera_timestamped'
+        fake._costmap_camera_sync_settings = CostmapCameraSyncSettings()
+        fake._perception_frame_delay = PerceptionFrameDelay(
+            delay_sec=0.12, max_age_sec=0.30,
+        )
+
+    def send(t, *, vx=0.0, vy=0.0, wz=0.0, age=0.02, frame='robot/odom'):
+        clock[0] = t
+        msg = viewer_node.Odometry()
+        msg.header.frame_id = frame
+        stamp = int(round((t - age) * 1e9))
+        msg.header.stamp.sec = stamp // 1_000_000_000
+        msg.header.stamp.nanosec = stamp % 1_000_000_000
+        msg.twist.twist.linear.x = vx
+        msg.twist.twist.linear.y = vy
+        msg.twist.twist.angular.z = wz
+        viewer_node.ArPathViewerNode._on_stop_odom(fake, msg)
+
+    for t in (100.0, 100.2, 100.4, 100.6):
+        send(t)
+    display, observed = viewer_node.ArPathViewerNode._stop_display_for_frame(fake)
+    assert observed and display.elapsed_sec == pytest.approx(0.6)
+    assert display.odom_distance_m == pytest.approx(0.2)
+    viewer_node.ArPathViewerNode._tick(fake)
+    if sync_wait:
+        assert fake._diagnostics.current_state == 'FRAME SYNC WAIT'
+    expected = np.zeros((480, 640, 3), np.uint8)
+    OperatorUiRenderer().draw_mission(expected, None, display)
+    roi = np.s_[349:397, 8:338]
+    assert np.count_nonzero(expected[roi]) > 500
+    assert np.array_equal(fake._writer.frames[-1][roi], expected[roi])
+
+    # Physical rotation, lateral motion, stale samples and wrong frames must
+    # never generate a stop card. A genuine stationary episode can restart.
+    for t, kwargs in ((100.7, {'wz': 0.4}), (100.8, {'vy': 0.2}),
+                      (100.9, {'age': 0.6}), (101.0, {'frame': 'map'})):
+        send(t, **kwargs)
+        assert viewer_node.ArPathViewerNode._stop_display_for_frame(fake) == (None, False)
+    viewer_node.ArPathViewerNode._tick(fake)
+    assert not np.array_equal(fake._writer.frames[-1][roi], expected[roi])
+    for t in (101.1, 101.3, 101.5, 101.7):
+        send(t)
+    assert viewer_node.ArPathViewerNode._stop_display_for_frame(fake)[0] is not None
+    clock[0] = 102.1
+    assert viewer_node.ArPathViewerNode._stop_display_for_frame(fake) == (None, False)

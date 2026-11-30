@@ -185,6 +185,22 @@ class DiagnosticReporter:
             f"offscreen_guidance frame_id={frame_id!r} {detail}",
         )
 
+    def stop_observation(self, received, fresh, age, input_state,
+                         eligible, stopped, requested) -> None:
+        """Bounded evidence for why the physical stop card can/cannot appear."""
+        if not self.enabled:
+            return
+        now = self.clock()
+        previous = self._last_emitted.get("stop_observation")
+        if previous is not None and now - previous < self.min_interval_sec:
+            return
+        self._emit(
+            "info", "stop_observation",
+            f"stop_observation rx={received} fresh={fresh} age_sec={age} "
+            f"input={input_state} eligible={eligible} stopped={stopped} "
+            f"card_requested={requested}",
+        )
+
     def reference_update(self, event: str, valid: bool, detail: str) -> None:
         """Rate-limit reference-path diagnostics independently from /plan."""
         self.reference_receive_count += int(event == "path_state")

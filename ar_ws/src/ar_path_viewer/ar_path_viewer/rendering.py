@@ -775,9 +775,10 @@ def render_frame(
         _draw_bottom_badge(
             frame, final_waypoint_status, (230, 230, 230),
         )
-    if navigation_status and (not complete or large_completion) and state in (
-        "ACTIVE", "PATH OUT OF VIEW", "REPLANNING", "NAVIGATION HOLD"
-    ):
+    if (navigation_status and navigation_status != "PERSON SEARCH FAULT"
+            and (not complete or large_completion) and state in (
+                "ACTIVE", "PATH OUT OF VIEW", "REPLANNING", "NAVIGATION HOLD",
+            )):
         _draw_navigation_status(frame, navigation_status)
     if (travel_distance_status
             and (navigation_status == 'FINAL WP REACHED' or large_completion)):

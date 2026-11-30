@@ -297,9 +297,9 @@ class ArPathViewerNode(Node):
             # separate cadence limits exposure to the OS write cache.
             "recording_fsync_interval_sec": 2.0,
             "recording_shutdown_timeout_sec": 3.0,
-            # Matches the approximate bitrate of the confirmed playable
-            # 2026-11-28 OpenCV/mp4v recording without reducing resolution/fps.
-            "recording_mpeg4_bitrate_bps": 3000000,
+            # Compact mp4v profile; retain fMP4, resolution, FPS and one thread.
+            # Set 3000000 to recover the previous recording quality profile.
+            "recording_mpeg4_bitrate_bps": 1500000,
             "recording_ffmpeg_binary": "ffmpeg",
             "diagnostic_logging": True,
             "diagnostic_log_interval_sec": 5.0,
@@ -650,6 +650,12 @@ class ArPathViewerNode(Node):
         self._session_distance_meter = SessionOdomTravelDistanceMeter()
         autonomous_ui = self._operation_mode == "autonomous"
         self._stop_motion_gate = StopMotionGate() if autonomous_ui else None
+        self._stop_observation_lock = threading.RLock()
+        self._stop_rx_count = 0
+        self._stop_fresh_count = 0
+        self._stop_last_age = None
+        self._stop_last_stamp = None
+        self._stop_last_input = 'waiting_for_odometry'
         self._replanning_display_gate = (
             ReplanningDisplayGate(1.0) if autonomous_ui else None
         )
@@ -995,6 +1001,22 @@ class ArPathViewerNode(Node):
             Odometry, self._str('rotation_odom_topic'),
             self._on_rotation_odom, 100,
         )
+        # Keep historical odometry for distance and rotation unchanged. A
+        # separate latest-only read-only subscription prevents the expensive
+        # camera timer/default group from starving the physical-stop observer.
+        self._stop_odom_subscription = None
+        if autonomous_ui:
+            self._stop_callback_group = MutuallyExclusiveCallbackGroup()
+            stop_qos = QoSProfile(
+                depth=1, history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.VOLATILE,
+            )
+            self._stop_odom_subscription = self.create_subscription(
+                Odometry, self._str('rotation_odom_topic'),
+                self._on_stop_odom, stop_qos,
+                callback_group=self._stop_callback_group,
+            )
         self._person_search_active_subscription = None
         self._follower_log_subscription = None
         if self._operation_mode == "autonomous":
@@ -1616,44 +1638,8 @@ class ArPathViewerNode(Node):
         if (stamp <= 0.0 or abs(now - stamp) > 0.75
                 or str(message.header.frame_id)
                 != self._str('rotation_odom_frame')):
-            stop_gate = getattr(self, '_stop_motion_gate', None)
-            if stop_gate is not None:
-                stop_gate.clear()
-                self._stop_candidate_distance = None
-                self._stop_ui_distance = None
             self._odom_rotation_gate.clear()
             return
-        stop_gate = getattr(self, '_stop_motion_gate', None)
-        if stop_gate is not None:
-            candidate_before = stop_gate.candidate_since
-            # A delayed measurement must not renew live STOPPED evidence.
-            # Rotation retains its existing, independent timestamp policy.
-            if 0.0 <= now - stamp <= stop_gate.stale_sec:
-                stopped = stop_gate.update(
-                    message.twist.twist.linear.x,
-                    message.twist.twist.angular.z,
-                    source_stamp=stamp,
-                )
-            else:
-                stop_gate.clear()
-                stopped = False
-            candidate_after = stop_gate.candidate_since
-            if candidate_after is None:
-                self._stop_candidate_distance = None
-                self._stop_ui_distance = None
-            elif candidate_after != candidate_before:
-                # update() can start a new candidate on the same callback
-                # that detects a gap; do not reuse the old frozen distance.
-                self._stop_ui_distance = None
-                session_meter = getattr(
-                    self, '_session_distance_meter', None
-                )
-                self._stop_candidate_distance = (
-                    None if session_meter is None
-                    else session_meter.live_snapshot()
-                )
-            if stopped and self._stop_ui_distance is None:
-                self._stop_ui_distance = self._stop_candidate_distance
         meter = getattr(self, '_odom_distance_meter', None)
         if meter is not None:
             # Only valid /odom/filtered timestamp and frame enter this meter.
@@ -1670,6 +1656,96 @@ class ArPathViewerNode(Node):
                 self._log_info(
                     f'measured_in_place_rotation direction={direction!r}'
                 )
+
+    def _on_stop_odom(self, message: Odometry) -> None:
+        """Latest measured motion only; independent of camera and Path sync."""
+        gate = self._stop_motion_gate
+        if gate is None:
+            return
+        now = self._ros_now_sec()
+        stamp = (float(message.header.stamp.sec)
+                 + float(message.header.stamp.nanosec) * 1e-9)
+        age = now - stamp
+        with self._stop_observation_lock:
+            self._stop_rx_count += 1
+            self._stop_last_age = age
+            self._stop_last_stamp = stamp
+            previous = gate.candidate_since
+            if str(message.header.frame_id) != self._str('rotation_odom_frame'):
+                self._stop_last_input = 'frame_mismatch'
+                gate.clear()
+                stopped = False
+            elif not (stamp > 0.0 and 0.0 <= age <= gate.stale_sec):
+                self._stop_last_input = 'stale_or_invalid_stamp'
+                gate.clear()
+                stopped = False
+            else:
+                self._stop_fresh_count += 1
+                velocity = message.twist.twist
+                # Include lateral motion in case a source supplies it.
+                stopped = gate.update(
+                    math.hypot(velocity.linear.x, velocity.linear.y),
+                    velocity.angular.z, source_stamp=stamp,
+                )
+                self._stop_last_input = 'fresh'
+            candidate = gate.candidate_since
+            if candidate is None:
+                self._stop_candidate_distance = None
+                self._stop_ui_distance = None
+            elif candidate != previous:
+                self._stop_candidate_distance = (
+                    self._session_distance_meter.live_snapshot()
+                )
+                self._stop_ui_distance = None
+            if stopped and self._stop_ui_distance is None:
+                self._stop_ui_distance = self._stop_candidate_distance
+
+    def _stop_display_for_frame(self, reason='理由不明'):
+        """Capture a coherent stop snapshot for any autonomous camera frame."""
+        lock = getattr(self, '_stop_observation_lock', None)
+        with lock if lock is not None else nullcontext():
+            gate = getattr(self, '_stop_motion_gate', None)
+            eligible = (
+                getattr(self, '_operation_mode', 'autonomous') == 'autonomous'
+                and getattr(self, '_route_completion', None) is None
+                and getattr(self, '_mission_started_monotonic', None) is not None
+            )
+            last_stamp = getattr(self, '_stop_last_stamp', None)
+            # Check source freshness at output as well as callback arrival.
+            if gate is not None and last_stamp is not None:
+                if not 0.0 <= self._ros_now_sec() - last_stamp <= gate.stale_sec:
+                    gate.clear()
+                    self._stop_candidate_distance = None
+                    self._stop_ui_distance = None
+            stopped = gate is not None and gate.is_stopped()
+            elapsed = gate.elapsed() if stopped else None
+            result = None
+            if eligible and elapsed is not None:
+                frozen = getattr(self, '_stop_ui_distance', None)
+                if frozen is None:
+                    frozen = (getattr(self, '_stop_candidate_distance', None)
+                              or self._session_distance_meter.live_snapshot())
+                    self._stop_ui_distance = frozen
+                result = StopDisplay(
+                    elapsed_sec=elapsed,
+                    odom_distance_m=(frozen.observed_m if frozen.available else None),
+                    odom_lower_bound=frozen.is_observed_lower_bound,
+                    reason_japanese=reason,
+                )
+            elif gate is None or gate.candidate_since is None:
+                self._stop_ui_distance = None
+            diagnostic_args = (
+                getattr(self, '_stop_rx_count', 0),
+                getattr(self, '_stop_fresh_count', 0),
+                getattr(self, '_stop_last_age', None),
+                getattr(self, '_stop_last_input', 'unknown'),
+                eligible, stopped, result is not None,
+            )
+        # Never hold the motion lock while writing diagnostic logs.
+        diagnostic = getattr(self, '_diagnostics', None)
+        if gate is not None and diagnostic is not None:
+            diagnostic.stop_observation(*diagnostic_args)
+        return result, stopped
 
     def _on_person_search_active(self, message: Bool) -> None:
         """Observe V8 worker activity; this callback never controls V8."""
@@ -1913,7 +1989,14 @@ class ArPathViewerNode(Node):
                     )
                 ):
                     self._mission_started_monotonic = time.monotonic()
-                self._stop_ui_distance = None
+                if not map_transition:
+                    lock = getattr(self, '_stop_observation_lock', None)
+                    with lock if lock is not None else nullcontext():
+                        stop_gate = getattr(self, '_stop_motion_gate', None)
+                        if stop_gate is not None and hasattr(stop_gate, 'clear'):
+                            stop_gate.clear()
+                        self._stop_candidate_distance = None
+                        self._stop_ui_distance = None
                 self._log_info(
                     'autonomous_odom_session_started '
                     f'route={identity[0][:12]} waypoint_count={identity[1]} '
@@ -2152,8 +2235,8 @@ class ArPathViewerNode(Node):
         self._mission_ui_cached = None
         self._last_minimap_snapshot_ui = None
         self._last_costmap_visual_context = ''
-        self._stop_candidate_distance = None
-        self._stop_ui_distance = None
+        # Physical odometry is independent of map coordinates. Do not reset
+        # a confirmed stop or its distance solely because the map changed.
         for name in ('_guidance_stability', '_path_transition_gate'):
             gate = getattr(self, name, None)
             if gate is not None:
@@ -2591,6 +2674,12 @@ class ArPathViewerNode(Node):
         localization_gate = getattr(self, '_localization_status_gate', None)
         localization_notice = None
         live_alert_for_output = None
+        # STOPPED is a measured physical observation, not a projection.
+        # Even the early FRAME SYNC WAIT branch must show it.
+        early_stop_display = None
+        if (autonomous_mode and (image is None or self._camera_error
+                or self._config_error or waiting_for_delayed_frame)):
+            early_stop_display, _ = ArPathViewerNode._stop_display_for_frame(self)
         if image is None:
             image = np.zeros((self._intrinsics.height, self._intrinsics.width, 3), np.uint8)
             state = "CAMERA UNAVAILABLE"
@@ -2611,6 +2700,7 @@ class ArPathViewerNode(Node):
                 ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                stop_display=early_stop_display,
                 operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
@@ -2635,6 +2725,7 @@ class ArPathViewerNode(Node):
                 ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                stop_display=early_stop_display,
                 operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
@@ -2659,6 +2750,7 @@ class ArPathViewerNode(Node):
                 ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                stop_display=early_stop_display,
                 operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
@@ -2742,6 +2834,7 @@ class ArPathViewerNode(Node):
                 ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
+                stop_display=early_stop_display,
                 operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
@@ -3961,15 +4054,15 @@ class ArPathViewerNode(Node):
                             self, '_person_search_active_received_monotonic', 0.0
                         ) <= 1.5
                     )
+            stop_display, physical_stop = ArPathViewerNode._stop_display_for_frame(self)
             crosswalk_wait = False
             crosswalk = getattr(self, '_crosswalk_wait', None)
             if crosswalk is not None:
                 now = self._ros_now_sec()
                 progress_gate = self._waypoint_progress_gate
                 view, hold = progress_gate.wait_evidence(now)
-                motion = getattr(self, '_stop_motion_gate', None)
                 crosswalk_wait = crosswalk.active(
-                    view, hold, motion is not None and motion.is_stopped(),
+                    view, hold, physical_stop,
                     now, progress_gate.timeout_sec,
                     getattr(self, '_map_transition_pending', False)
                     or route_completion is not None,
@@ -4063,41 +4156,13 @@ class ArPathViewerNode(Node):
                 else:
                     self._mission_ui_cached = mission_display
                     self._mission_ui_last_update = ui_now
-            stop_gate = getattr(self, '_stop_motion_gate', None)
-            truly_stopped = bool(
-                route_completion is None
-                and getattr(self, '_operation_mode', 'autonomous')
-                == 'autonomous'
-                and started is not None
-                and stop_gate is not None
-                and stop_gate.is_stopped()
-            )
-            if truly_stopped:
-                if getattr(self, '_stop_ui_distance', None) is None:
-                    self._stop_ui_distance = (
-                        getattr(self, '_stop_candidate_distance', None)
-                        or odom_snapshot
-                    )
-                frozen = self._stop_ui_distance
+            if stop_display is not None:
                 reason = "人物探索中" if person_search_active else "理由不明"
                 if crosswalk_wait and not person_search_active:
                     reason = "横断歩道待機中"
-                elif navigation_status == "UPDATING ROUTE":
+                elif not person_search_active and navigation_status == "UPDATING ROUTE":
                     reason = "経路更新中"
-                stop_display = StopDisplay(
-                    elapsed_sec=stop_gate.elapsed(),
-                    odom_distance_m=(
-                        frozen.observed_m if frozen.available else None
-                    ),
-                    odom_lower_bound=frozen.is_observed_lower_bound,
-                    reason_japanese=reason,
-                )
-            else:
-                # Motion/staleness callbacks own episode reset. Merely
-                # switching ACTIVE/PATH STALE/HOLD display state must not
-                # reset the confirmed stop onset or its frozen distance.
-                if stop_gate is None or stop_gate.candidate_since is None:
-                    self._stop_ui_distance = None
+                stop_display = replace(stop_display, reason_japanese=reason)
             render_started_monotonic = time.monotonic()
             frame = render_frame(
                 image,

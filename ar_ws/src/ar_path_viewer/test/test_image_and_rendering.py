@@ -1019,3 +1019,15 @@ def test_held_warning_has_same_foreground_priority_as_live_warning():
                           costmap_alert_history=CostmapAlertHistory(alert, 1.0, 'CLEARED'),
                           **kwargs)
     assert np.array_equal(actual[120:205, 420:478], expected[120:205, 420:478])
+
+
+def test_person_search_fault_label_is_not_drawn_but_hold_remains():
+    image = np.zeros((480, 640, 3), np.uint8)
+    fault = render_frame(image, [], 'NAVIGATION HOLD',
+                         navigation_status='PERSON SEARCH FAULT', debug_overlay=True)
+    neutral = render_frame(image, [], 'NAVIGATION HOLD', debug_overlay=True)
+    assert np.array_equal(fault, neutral)
+    active_search = render_frame(image, [], 'NAVIGATION HOLD',
+                                 navigation_status='PERSON SEARCH', person_search_active=True,
+                                 debug_overlay=True)
+    assert not np.array_equal(active_search, neutral)

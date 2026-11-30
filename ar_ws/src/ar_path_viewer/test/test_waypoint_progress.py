@@ -188,3 +188,13 @@ def test_nonsequential_waypoint_numbers_keep_true_final_identity():
     assert gate.destination_status(100.3, 5, 0.8, 0.1, 1.0) == (
         'NEXT WP #90: 80 cm | FINAL WP #90: 80 cm'
     )
+
+
+def test_person_search_fault_still_revokes_path_authorization():
+    gate = WaypointProgressGate()
+    assert gate.update(follower_state(), 100.0, path_generation=8)
+    assert gate.authorizes_plan(100.1, 9)
+    assert not gate.update(follower_state(activity=7, allowed=False, stamp=100.2),
+                           100.2, path_generation=9)
+    assert gate.navigation_hold_status(100.3) == 'PERSON SEARCH FAULT'
+    assert not gate.authorizes_plan(100.3, 10)
