@@ -47,6 +47,7 @@ def generate_launch_description():
             'robot_base_frame': 'robot/base_footprint',
             'waypoint_file': LaunchConfiguration('waypoint_file'),
             'target_length_m': '11.0',
+            'max_goals_per_request': LaunchConfiguration('max_goals_per_request'),
             'minimum_length_m': '8.0',
             'maximum_length_m': '15.0',
             'refresh_period_sec': '3.0',
@@ -146,6 +147,7 @@ def generate_launch_description():
     )
     return LaunchDescription([
         DeclareLaunchArgument('waypoint_file', default_value=''),
+        DeclareLaunchArgument('max_goals_per_request', default_value='0'),
         DeclareLaunchArgument('next_waypoint_index', default_value='1'),
         DeclareLaunchArgument('safe_section_end_index', default_value='7'),
         DeclareLaunchArgument('goal_generation', default_value='1'),

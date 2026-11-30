@@ -11,12 +11,12 @@ import math
 import os
 from pathlib import Path as FilePath
 import shutil
-import signal
-import subprocess
 from time import monotonic
+from uuid import uuid4
 
 from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
+from nav_msgs.msg import OccupancyGrid
 from nav_msgs.msg import Path
 from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
@@ -31,6 +31,8 @@ from robotbase_waypoint_interfaces.msg import (
 )
 
 from .follower_state import FollowerSnapshot
+from .live_map_monitor import LiveMapMonitor
+from .process_group import ReferencePlannerProcess
 from .runtime_selection import (
     default_launcher_map_state_path,
     LauncherMapStateReader,
@@ -67,6 +69,7 @@ def make_reference_process_command(
     use_sim_time: bool,
     params_file: str = '',
     ros2_executable: str = 'ros2',
+    child_state_topic: str = '',
 ) -> list[str]:
     """Build one argument-safe planning-only launch command."""
     command = [
@@ -80,52 +83,14 @@ def make_reference_process_command(
         f'waypoint_file:={selection.waypoint_selection.waypoint_yaml}',
         f'robot_base_frame:={robot_base_frame}',
     ]
+    if child_state_topic:
+        command.extend([
+            f'reference_path_state_topic:={child_state_topic}',
+            f'reference_path_topic:={child_state_topic}_path',
+        ])
     if params_file:
         command.append(f'params_file:={params_file}')
     return command
-
-
-class ReferencePlannerProcess:
-    """Own exactly one descendant launch process and its process group."""
-
-    def __init__(self, popen=subprocess.Popen) -> None:
-        self._popen = popen
-        self.process = None
-        self.command = None
-
-    @property
-    def running(self) -> bool:
-        """Return whether the owned launch process is still alive."""
-        return self.process is not None and self.process.poll() is None
-
-    def start(self, command: list[str]) -> None:
-        """Start a new isolated reference launch without a shell."""
-        if self.running:
-            raise RuntimeError('reference Planner process is already running')
-        self.command = list(command)
-        self.process = self._popen(command, start_new_session=True)
-
-    def poll(self):
-        """Return the child result, or None while it remains active."""
-        return None if self.process is None else self.process.poll()
-
-    def stop(self, timeout_sec: float = 8.0) -> None:
-        """Terminate only the process group created by :meth:`start`."""
-        process = self.process
-        self.process = None
-        if process is None or process.poll() is not None:
-            return
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=timeout_sec)
-        except ProcessLookupError:
-            return
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                return
-            process.wait(timeout=2.0)
 
 
 class ReferencePlannerAutoSupervisor(Node):
@@ -139,6 +104,8 @@ class ReferencePlannerAutoSupervisor(Node):
             'map_state_max_initial_age_sec': 86400.0,
             'follower_node_name': '/koko_waypoint_follower',
             'follower_state_topic': '/waypoint_follower/reference_state',
+            'map_topic': '/map',
+            'map_frame': 'map',
             'follower_state_timeout_sec': 2.5,
             # Process-only grace, never extends path/heartbeat validity.
             'follower_process_grace_sec': 5.0,
@@ -210,17 +177,37 @@ class ReferencePlannerAutoSupervisor(Node):
             self._follower_callback,
             reference_state_qos(),
         )
+        self._live_map_monitor = LiveMapMonitor(
+            str(self.get_parameter('map_frame').value)
+        )
+        self._map_subscription = self.create_subscription(
+            OccupancyGrid,
+            str(self.get_parameter('map_topic').value),
+            self._live_map_callback,
+            reference_state_qos(),
+        )
         output_qos = reference_output_qos()
         self._path_publisher = self.create_publisher(
             Path,
             str(self.get_parameter('reference_path_topic').value),
             output_qos,
         )
-        self._state_publisher = self.create_publisher(
-            ReferencePathState,
-            str(self.get_parameter('reference_path_state_topic').value),
-            output_qos,
+        self._state_topic = str(
+            self.get_parameter('reference_path_state_topic').value
         )
+        self._state_publisher = self.create_publisher(
+            ReferencePathState, self._state_topic, reference_state_qos()
+        )
+        # This topic is owned by the Supervisor for its whole lifetime.
+        # ReferencePathState is reused as a stamped selection envelope on a
+        # DISTINCT topic: valid means map/route selection verified, not Path.
+        self._map_selection_publisher = self.create_publisher(
+            ReferencePathState, '/ar/map_selection_state', reference_state_qos()
+        )
+        self._last_map_selection_key = None
+        self._last_verified_selection = None
+        self._child_state_subscription = None
+        self._child_state_token = None
         self._process = ReferencePlannerProcess()
         self._follower = None
         self._follower_received_at = None
@@ -239,7 +226,10 @@ class ReferencePlannerAutoSupervisor(Node):
         self._planner_epoch = 0
         self._active_selection = None
         self._blocked_map_identity = None
+        self._blocked_live_map_hash = None
         self._blocked_route_sha256 = None
+        self._active_follower_identity = None
+        self._blocked_follower_identity = None
         self._last_invalid_reason = None
         self._timer = self.create_timer(poll_period, self._tick)
         self._invalidate('auto_selection_startup')
@@ -249,6 +239,55 @@ class ReferencePlannerAutoSupervisor(Node):
             f'follower_node={self._follower_node_name!r} '
             'manual_map_or_waypoint_arguments=false'
         )
+
+    def _live_map_callback(self, message: OccupancyGrid) -> None:
+        """Invalidate an owned old-map Planner as soon as /map changes."""
+        accepted, changed, observation_reason = self._live_map_monitor.observe(
+            message
+        )
+        active = self._active_selection or getattr(
+            self, '_last_verified_selection', None
+        )
+        if not accepted:
+            # Do not invent a new route boundary from a malformed sample.
+            # Keep the last verified selection for the next valid /map.
+            self._reconcile(None, f'live_map_invalid_sample {observation_reason}')
+            return
+        identity = self._live_map_monitor.identity
+        if not changed or identity is None:
+            return
+        geometry = (
+            identity.width, identity.height, identity.resolution,
+            identity.origin_x, identity.origin_y, identity.origin_yaw,
+        )
+        self.get_logger().info(
+            'live_map_generation_changed '
+            f'generation={self._live_map_monitor.generation} '
+            f'geometry={geometry} '
+            f'data_sha256={identity.data_sha256}'
+        )
+        if (active is None
+                or getattr(self, '_blocked_live_map_hash', None) is not None):
+            # A second real map can arrive while the old child is already
+            # stopped. Compare the next selection with the newest live map,
+            # not with an obsolete intermediate map hash. Keep the route
+            # barrier until a verified replacement route is available.
+            if getattr(self, '_blocked_live_map_hash', None) is not None:
+                self._blocked_live_map_hash = identity.data_sha256
+            return
+        reason = identity.match_reason(
+            active.map_selection.keepout.map_signature
+        )
+        if not reason:
+            return
+        # A live map boundary separates route generations.  Remember the
+        # exact Follower identity which authorized the old child so an
+        # unchanged stale route cannot restart on the new map.
+        self._blocked_live_map_hash = identity.data_sha256
+        self._blocked_follower_identity = self._active_follower_identity
+        if getattr(self, '_blocked_route_sha256', None) is None:
+            self._blocked_route_sha256 = active.waypoint_selection.route.sha256
+        self._reconcile(None, reason)
 
     def _positive_parameter(self, name: str) -> float:
         value = float(self.get_parameter(name).value)
@@ -280,10 +319,9 @@ class ReferencePlannerAutoSupervisor(Node):
         self._follower_received_at = None
         self._waypoint_status = SelectionStatus(None, reason)
         self._parameter_identity = None
-        # A confirmed heartbeat loss separates two Follower lifetimes.  A
-        # later Follower may intentionally reuse the same route on a new map.
-        self._blocked_map_identity = None
-        self._blocked_route_sha256 = None
+        # A missing or malformed heartbeat does not prove that a route
+        # belongs to a new map. Keep an existing map/route barrier across
+        # Follower outages; the verified selection guard alone releases it.
         self._reconcile(None, reason)
 
     def _request_waypoint_parameter(self, now: float) -> None:
@@ -364,6 +402,13 @@ class ReferencePlannerAutoSupervisor(Node):
         map_status = self._map_reader.read()
         if not map_status.valid:
             return None, map_status.reason
+        live_map_monitor = getattr(self, '_live_map_monitor', None)
+        if live_map_monitor is not None:
+            live_map_reason = live_map_monitor.selection_reason(
+                map_status.value.keepout.map_signature
+            )
+            if live_map_reason:
+                return None, live_map_reason
         if self._follower is None or self._follower_received_at is None:
             return None, 'waiting_for_follower_state'
         follower_age = now - self._follower_received_at
@@ -411,6 +456,22 @@ class ReferencePlannerAutoSupervisor(Node):
         """Do not pair a newly selected map with the old live route."""
         map_identity = candidate.map_selection.identity
         route_sha256 = candidate.waypoint_selection.route.sha256
+        follower = getattr(self, '_follower', None)
+        follower_identity = (
+            None if follower is None else follower.identity
+        )
+        blocked_live_hash = getattr(self, '_blocked_live_map_hash', None)
+        if blocked_live_hash is not None:
+            selected_hash = (
+                candidate.map_selection.keepout.map_signature.data_sha256
+            )
+            if selected_hash != blocked_live_hash:
+                return None, 'waiting_for_launcher_selection_after_live_map_change'
+            if route_sha256 == self._blocked_route_sha256:
+                return None, 'waiting_for_follower_route_after_map_change'
+            self._blocked_live_map_hash = None
+            self._blocked_follower_identity = None
+            self._blocked_route_sha256 = None
         if self._blocked_map_identity is not None:
             if map_identity != self._blocked_map_identity:
                 self._blocked_map_identity = None
@@ -429,6 +490,7 @@ class ReferencePlannerAutoSupervisor(Node):
         ):
             self._blocked_map_identity = map_identity
             self._blocked_route_sha256 = route_sha256
+            self._blocked_follower_identity = follower_identity
             return None, 'waiting_for_follower_route_after_map_change'
         return candidate, 'selection_verified'
 
@@ -445,9 +507,11 @@ class ReferencePlannerAutoSupervisor(Node):
                 or self._planner_active_seen):
             return
         if now - started >= self._planner_activation_timeout:
+            self._close_child_state()
             self._invalidate('reference_planner_activation_timeout')
             self._process.stop()
             self._active_selection = None
+            self._active_follower_identity = None
             self._planner_started_at = None
             self._planner_state_future = None
             self._planner_epoch += 1
@@ -493,15 +557,50 @@ class ReferencePlannerAutoSupervisor(Node):
         self._check_planner_activation(now)
         if self._process.process is not None and not self._process.running:
             result = self._process.poll()
-            self._process.process = None
+            self._close_child_state()
             self._active_selection = None
+            self._active_follower_identity = None
             self._planner_started_at = None
             self._planner_state_future = None
             self._planner_epoch = getattr(self, '_planner_epoch', 0) + 1
             self._invalidate(f'reference_planner_exited returncode={result}')
             self._next_process_retry_at = now + self._process_retry
+            if self._process.stop() is False:
+                return  # Never start a second group while cleanup is pending.
         desired, reason = self._desired_selection(now)
         self._reconcile(desired, reason, now)
+
+    def _publish_map_selection(self, desired, reason: str) -> None:
+        """Publish selection evidence independently of reference action results."""
+        monitor = self._live_map_monitor
+        is_map_wait = (
+            reason.startswith('live_map_')
+            or reason in (
+                'waiting_for_launcher_selection_after_live_map_change',
+                'waiting_for_follower_route_after_map_change',
+            )
+        )
+        if desired is None and not is_map_wait:
+            return
+        route = None if desired is None else desired.waypoint_selection.route
+        key = (monitor.generation, route is not None,
+               '' if route is None else route.sha256,
+               0 if route is None else len(route.waypoints))
+        if key == self._last_map_selection_key:
+            return
+        state = ReferencePathState()
+        state.header.frame_id = str(self.get_parameter('map_frame').value)
+        state.header.stamp = self.get_clock().now().to_msg()
+        state.schema_version = ReferencePathState.SCHEMA_VERSION
+        state.valid = route is not None
+        state.planner_generation = monitor.generation
+        state.invalid_reason = '' if route is not None else reason
+        if route is not None:
+            state.route_sha256 = route.sha256
+            state.waypoint_count = len(route.waypoints)
+            self._last_verified_selection = desired
+        self._map_selection_publisher.publish(state)
+        self._last_map_selection_key = key
 
     def _reconcile(
         self,
@@ -510,6 +609,9 @@ class ReferencePlannerAutoSupervisor(Node):
         now: float | None = None,
     ) -> None:
         timestamp = monotonic() if now is None else now
+        publish_selection = getattr(self, '_publish_map_selection', None)
+        if desired is None and publish_selection is not None:
+            publish_selection(None, reason)
         if (
             desired is None
             and reason.startswith('follower_state_stale_grace ')
@@ -526,12 +628,16 @@ class ReferencePlannerAutoSupervisor(Node):
         if transition in ('wait', 'keep'):
             if desired is None:
                 self._invalidate(reason)
+            elif publish_selection is not None:
+                publish_selection(desired, reason)
             return
         self._invalidate(
             reason if desired is None else 'selection_change_in_progress'
         )
-        self._process.stop()
+        self._close_child_state()
+        cleaned = self._process.stop()
         self._active_selection = None
+        self._active_follower_identity = None
         self._planner_started_at = None
         self._planner_state_future = None
         self._planner_epoch = getattr(self, '_planner_epoch', 0) + 1
@@ -543,29 +649,44 @@ class ReferencePlannerAutoSupervisor(Node):
             reason if desired is None else 'selection_change_in_progress',
             force=True,
         )
+        if cleaned is False:
+            self._invalidate('reference_planner_cleanup_pending', force=True)
+            self._next_process_retry_at = timestamp + self._process_retry
+            return
+        # Selection is independent of Planner startup, lifecycle and results.
+        # The old child is already gone before this barrier can be released.
+        if desired is not None and publish_selection is not None:
+            publish_selection(desired, reason)
         if desired is None or timestamp < self._next_process_retry_at:
             return
-        command = make_reference_process_command(
-            desired,
-            namespace=str(
-                self.get_parameter('reference_namespace').value
-            ),
-            robot_base_frame=str(
-                self.get_parameter('robot_base_frame').value
-            ),
-            use_sim_time=bool(self.get_parameter('use_sim_time').value),
-            params_file=str(
-                self.get_parameter('reference_params_file').value
-            ).strip(),
-            ros2_executable=shutil.which('ros2') or 'ros2',
-        )
         try:
+            child_topic = self._open_child_state()
+            command = make_reference_process_command(
+                desired,
+                child_state_topic=child_topic,
+                namespace=str(
+                    self.get_parameter('reference_namespace').value
+                ),
+                robot_base_frame=str(
+                    self.get_parameter('robot_base_frame').value
+                ),
+                use_sim_time=bool(self.get_parameter('use_sim_time').value),
+                params_file=str(
+                    self.get_parameter('reference_params_file').value
+                ).strip(),
+                ros2_executable=shutil.which('ros2') or 'ros2',
+            )
             self._process.start(command)
         except (OSError, RuntimeError) as error:
+            self._close_child_state()
             self._invalidate(f'reference_planner_start_failed {error}')
             self._next_process_retry_at = timestamp + self._process_retry
             return
         self._active_selection = desired
+        self._active_follower_identity = (
+            None if getattr(self, '_follower', None) is None
+            else self._follower.identity
+        )
         self._planner_started_at = timestamp
         self._planner_active_seen = False
         self._planner_state_future = None
@@ -593,15 +714,65 @@ class ReferencePlannerAutoSupervisor(Node):
         state.valid = False
         state.invalid_reason = reason
         state.path = path
+        # The public writer belongs to this Supervisor for its lifetime.
         self._state_publisher.publish(state)
         self._last_invalid_reason = reason
         self.get_logger().warning(
             f'reference_auto_unavailable reason={reason}'
         )
 
+    def _open_child_state(self) -> str:
+        """Subscribe to a unique private topic before spawning each launch."""
+        self._close_child_state()
+        token = uuid4().hex
+        topic = f'/ar/reference_internal/session_{token}/state'
+        self._child_state_token = token
+        self._child_state_subscription = self.create_subscription(
+            ReferencePathState, topic,
+            lambda message: self._relay_child_state(message, token),
+            reference_state_qos(),
+        )
+        return topic
+
+    def _close_child_state(self) -> None:
+        """Revoke the old session before stopping or replacing the child."""
+        self._child_state_token = None
+        subscription = self._child_state_subscription
+        self._child_state_subscription = None
+        if subscription is not None:
+            self.destroy_subscription(subscription)
+
+    def _relay_child_state(self, message, token: str) -> None:
+        """Relay only the current owned child without renewing its timestamps."""
+        if (token != self._child_state_token or not self._process.running
+                or self._active_selection is None):
+            return
+        if message.schema_version != ReferencePathState.SCHEMA_VERSION:
+            return
+        if message.valid:
+            follower = self._follower
+            received = self._follower_received_at
+            route = self._active_selection.waypoint_selection.route
+            if (follower is None or received is None
+                    or monotonic() - received > self._follower_timeout
+                    or not follower.reference_allowed
+                    or message.route_sha256 != route.sha256
+                    or message.waypoint_count != len(route.waypoints)
+                    or (message.route_sha256, message.next_waypoint_index,
+                        message.next_waypoint_number, message.navigation_mode,
+                        message.goal_generation, message.safe_section_end_index)
+                    != follower.identity):
+                return
+        self._path_publisher.publish(message.path)
+        self._state_publisher.publish(message)
+        if message.valid:
+            self._last_invalid_reason = None
+
     def destroy_node(self):
-        """Invalidate first, then stop only the owned planning subprocess."""
+        """Stop only the owned child and invalidate the public topic."""
         try:
+            self._close_child_state()
+            self._process.stop()
             if rclpy.ok(context=self.context):
                 try:
                     self._invalidate('auto_supervisor_shutdown')

@@ -55,6 +55,7 @@ def _launch_viewer(context):
     # The checked-in base YAML remains false. Only this explicit test launch
     # enables reference rendering after all Viewer gates pass.
     parameters.append({'reference_path_enabled': True})
+    parameters.append({'map_selection_state_topic': '/ar/map_selection_state'})
     viewer = Node(
         package='ar_path_viewer',
         executable='ar_path_viewer',
@@ -106,6 +107,8 @@ def generate_launch_description():
                 'map_state_max_initial_age_sec'),
             'follower_node_name': LaunchConfiguration('follower_node_name'),
             'follower_state_topic': '/waypoint_follower/reference_state',
+            'map_topic': LaunchConfiguration('map_topic'),
+            'map_frame': LaunchConfiguration('map_frame'),
             'reference_path_topic': '/ar/reference_path',
             'reference_path_state_topic': '/ar/reference_path_state',
             'reference_namespace': LaunchConfiguration('reference_namespace'),
@@ -119,6 +122,8 @@ def generate_launch_description():
             'map_state_max_initial_age_sec', default_value='86400.0'),
         DeclareLaunchArgument(
             'follower_node_name', default_value='/koko_waypoint_follower'),
+        DeclareLaunchArgument('map_topic', default_value='/map'),
+        DeclareLaunchArgument('map_frame', default_value='map'),
         DeclareLaunchArgument('reference_namespace', default_value='ar_reference'),
         DeclareLaunchArgument(
             'robot_base_frame',

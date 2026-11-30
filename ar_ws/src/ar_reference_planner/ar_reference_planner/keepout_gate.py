@@ -61,7 +61,19 @@ def _yaw_from_quaternion(quaternion) -> float:
 
 def occupancy_data_sha256(data) -> str:
     """Hash signed int8 OccupancyGrid data in a transport-independent form."""
-    return hashlib.sha256(bytes(int(value) & 0xff for value in data)).hexdigest()
+    # rclpy exposes ``int8[]`` as an ``array('b')`` on the robot.  Hash its
+    # buffer directly: constructing one Python ``int`` per cell made a large
+    # static /map needlessly expensive.  The fallback keeps message-shaped
+    # test doubles and alternate ROS type-support implementations compatible.
+    try:
+        view = memoryview(data)
+        if not view.c_contiguous or view.ndim != 1 or view.itemsize != 1:
+            raise TypeError('OccupancyGrid data is not a contiguous byte vector')
+        return hashlib.sha256(view.cast('B')).hexdigest()
+    except (TypeError, ValueError):
+        return hashlib.sha256(
+            bytes(int(value) & 0xff for value in data)
+        ).hexdigest()
 
 
 class KeepoutReadinessGate:

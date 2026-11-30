@@ -1,7 +1,6 @@
 from types import SimpleNamespace
 
 import pytest
-from rclpy.logging import get_logger
 
 from ar_path_viewer.diagnostics import DiagnosticReporter
 
@@ -90,6 +89,7 @@ def test_localization_diagnostics_are_rate_limited_but_log_transitions():
 
 
 def test_real_rclpy_logger_allows_warning_info_warning_transitions():
+    from rclpy.logging import get_logger
     reporter = DiagnosticReporter(
         True,
         get_logger("ar_path_viewer_diagnostics_severity_regression"),
@@ -374,3 +374,54 @@ def test_emitted_diagnostics_are_forwarded_to_session_sink():
     assert "plan_rx" in saved[0][1]
     assert "path_projection" in saved[1][1]
     assert "path_length_m=8.0" in saved[1][1]
+
+
+def test_wall_fps_uses_counter_deltas_and_not_source_interval_estimates():
+    now = [10.0]
+    counts = [100, 98, 95, 3]
+    logger = RecordingLogger()
+    reporter = DiagnosticReporter(True, logger, 5.0, clock=lambda: now[0])
+    calls = []
+    def snapshot():
+        calls.append(now[0])
+        return (now[0], *counts)
+    common = dict(read_success=True, timestamp_usable=True,
+                  timestamp_reason='test', mode='direct', pending_frames=0,
+                  discarded_frames=0, recorded=False,
+                  source_counter_supplier=snapshot)
+    reporter.camera_pipeline(**common)
+    now[0] = 11.0
+    reporter.camera_timer_no_frame()
+    reporter.camera_pipeline(**common)
+    now[0] = 15.0
+    counts[:] = [205, 203, 197, 6]
+    reporter.camera_pipeline(**common)
+    assert calls == [10.0, 15.0]
+    log = logger.records[-1][1]
+    assert 'ros_callback_wall_fps=21.00' in log
+    assert 'ros_consumed_wall_fps=20.40' in log
+    assert 'ros_overwritten_wall_hz=0.60' in log
+    assert 'timer_no_frame_total=1' in log
+    assert reporter._counter_rates((1, 5), (2, 1), 1) == ('unavailable',)
+
+
+def test_throttled_camera_pipeline_skips_expensive_summary_but_keeps_samples():
+    now = [10.0]
+    logger = RecordingLogger()
+    reporter = DiagnosticReporter(True, logger, 5.0, clock=lambda: now[0])
+    common = dict(read_success=True, timestamp_usable=True,
+                  timestamp_reason='test', mode='direct', pending_frames=0,
+                  discarded_frames=0, recorded=False)
+    reporter.camera_pipeline(tick_duration_sec=0.001, **common)
+    original = reporter._camera_metric_summary
+    def unexpected(_):
+        raise AssertionError('summary computed despite rate limit')
+    reporter._camera_metric_summary = unexpected
+    now[0] = 11.0
+    reporter.camera_pipeline(tick_duration_sec=0.6, **common)
+    reporter._camera_metric_summary = original
+    now[0] = 15.0
+    reporter.camera_pipeline(tick_duration_sec=0.002, **common)
+    assert reporter.camera_read_count == 3
+    assert len(logger.records) == 2
+    assert 'max:600.0' in logger.records[-1][1]

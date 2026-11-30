@@ -169,6 +169,11 @@ class AsyncPacedVideoWriter:
         return getattr(self._paced.writer, "backend_name", "opencv_video_writer")
 
     @property
+    def process_pid(self):
+        """Report the encoder child PID separately from Viewer resource use."""
+        return getattr(self._paced.writer, "process_pid", None)
+
+    @property
     def fsync_count(self):
         return int(getattr(self._paced.writer, "fsync_count", 0))
 

@@ -654,6 +654,7 @@ def render_frame(
     operator_statuses: Iterable[str] = (),
     person_search_active: bool = False,
     operation_mode: str = "autonomous",
+    operator_status_drawn=None,
 ) -> np.ndarray:
     if state not in VALID_STATES:
         raise ValueError(f"unsupported viewer state: {state}")
@@ -908,12 +909,14 @@ def render_frame(
         reserved.append((10, 207, min(410, frame.shape[1] - 10), 280))
     if navigation_status == "ROUTE COMPLETE" or state.startswith("MAPPING"):
         reserved.append((80, 160, 560, 320))
-    _OPERATOR_UI.draw_status(
+    selected_status, status_rect = _OPERATOR_UI.draw_status(
         frame,
         operator_statuses,
         reserved=tuple(reserved),
         person_search=person_search_active,
     )
+    if operator_status_drawn is not None and status_rect is not None:
+        operator_status_drawn(selected_status)
     if navigation_status != "ROUTE COMPLETE" and not state.startswith("MAPPING"):
         _OPERATOR_UI.draw_mission(
             frame, mission_display, stop_display, reserved=tuple(reserved)

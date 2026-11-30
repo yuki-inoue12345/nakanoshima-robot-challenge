@@ -11,8 +11,11 @@ def test_launch_remaps_internal_plan_and_uses_reference_topic():
     launch = (PACKAGE / 'launch' / 'reference_planner.launch.py').read_text()
 
     assert "('plan', 'planner_internal_plan')" in launch
-    assert "'reference_path_topic': '/ar/reference_path'" in launch
-    assert "'reference_path_state_topic': '/ar/reference_path_state'" in launch
+    assert (
+        "DeclareLaunchArgument('reference_path_topic', default_value='/ar/reference_path')"
+        in launch
+    )
+    assert "'reference_path_state_topic', default_value='/ar/reference_path_state'" in launch
     assert "package='nav2_controller'" not in launch
     assert "package='nav2_bt_navigator'" not in launch
     assert "DeclareLaunchArgument('map', default_value='')" in launch
@@ -62,3 +65,39 @@ def test_production_topics_are_absolute_for_shared_inputs():
     assert 'topic: /scan3' in config
     assert 'topic: /hokuyo_scan' in config
     assert 'filters:' not in config
+
+
+def test_required_reference_process_exits_end_the_isolated_launch():
+    """Register shutdown handlers before starting all three owned nodes."""
+    import ast
+
+    source = (PACKAGE / 'launch' / 'reference_planner.launch.py').read_text()
+    tree = ast.parse(source)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    helper = functions['_shutdown_on_critical_exit']
+    calls = [node for node in ast.walk(helper) if isinstance(node, ast.Call)]
+    names = {node.func.id for node in calls if isinstance(node.func, ast.Name)}
+    assert {'RegisterEventHandler', 'OnProcessExit', 'EmitEvent', 'Shutdown'} <= names
+    handler = next(node for node in calls if isinstance(node.func, ast.Name)
+                   and node.func.id == 'OnProcessExit')
+    target = next(kw.value for kw in handler.keywords if kw.arg == 'target_action')
+    assert isinstance(target, ast.Name) and target.id == 'node'
+    on_exit = next(kw.value for kw in handler.keywords if kw.arg == 'on_exit')
+    assert isinstance(on_exit, ast.List) and len(on_exit.elts) == 1
+    event = on_exit.elts[0]
+    assert isinstance(event, ast.Call) and event.func.id == 'EmitEvent'
+    shutdown = next(kw.value for kw in event.keywords if kw.arg == 'event')
+    assert isinstance(shutdown, ast.Call) and shutdown.func.id == 'Shutdown'
+    result = functions['generate_launch_description'].body[-1]
+    assert isinstance(result, ast.Return)
+    actions = result.value.args[0].elts
+    registrations = {
+        action.args[0].id: index
+        for index, action in enumerate(actions)
+        if isinstance(action, ast.Call) and isinstance(action.func, ast.Name)
+        and action.func.id == '_shutdown_on_critical_exit'
+    }
+    starts = {action.id: index for index, action in enumerate(actions)
+              if isinstance(action, ast.Name)}
+    assert set(registrations) == {'planner', 'lifecycle', 'requester'}
+    assert max(registrations.values()) < min(starts[name] for name in registrations)

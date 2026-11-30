@@ -274,6 +274,14 @@ class LocalizationMonitor:
         # sighting cannot revalidate an unchecked 50-second gap.
         self._last_tf_hold_verified_at: float | None = None
 
+    def reset_for_map(self) -> None:
+        """Discard all pose/TF hold evidence from the previous map epoch."""
+        # Keep the diagnostic reception count cumulative. All quality and
+        # temporal evidence must be acquired anew in the new map coordinates.
+        count = self.receive_count
+        self.__init__(self.thresholds, self._clock)
+        self.receive_count = count
+
     def reject(self, reason: str, received_at: float | None = None) -> LocalizationStatus:
         now = self._now(received_at)
         self.receive_count += 1

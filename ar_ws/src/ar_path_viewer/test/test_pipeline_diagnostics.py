@@ -222,3 +222,16 @@ def test_metrics_do_not_retain_image_objects():
     snapshot = metrics.snapshot()
     assert set(snapshot) == {'interval_sec', 'counters', 'rates', 'samples'}
     assert snapshot['counters']['received'] == 1
+
+
+def test_live_counter_snapshot_distinguishes_consumed_frames_from_generation():
+    node = _Node()
+    source = RosLatestImageSource(node, '/camera', 3, 2)
+    node.callback(_image(1, 99.95))
+    node.callback(_image(2, 99.96))
+    source.read()
+    node.callback(_image(3, 99.97))
+    source.read()
+    _, received, accepted, consumed, overwritten = source.counter_snapshot()
+    assert (received, accepted, consumed, overwritten) == (3, 3, 2, 1)
+    assert source.last_read_metrics.callback_to_consumer_sec >= 0.0

@@ -12,10 +12,14 @@ from ar_reference_planner.keepout_config import (
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
+    EmitEvent,
     LogInfo,
     OpaqueFunction,
+    RegisterEventHandler,
     SetLaunchConfiguration,
 )
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterFile, ParameterValue
@@ -82,6 +86,18 @@ def _configure_selected_map(context):
     return actions
 
 
+def _shutdown_on_critical_exit(node, name):
+    """End this isolated launch if one required process exits."""
+    return RegisterEventHandler(
+        OnProcessExit(
+            target_action=node,
+            on_exit=[EmitEvent(event=Shutdown(
+                reason=f'reference_critical_process_exited: {name}',
+            ))],
+        )
+    )
+
+
 def generate_launch_description():
     """Return the namespaced planning-only launch description."""
     share = get_package_share_directory('ar_reference_planner')
@@ -141,6 +157,8 @@ def generate_launch_description():
             'use_sim_time': use_sim_time,
             'waypoint_file': LaunchConfiguration('waypoint_file'),
             'target_length_m': LaunchConfiguration('target_length_m'),
+            'max_goals_per_request': ParameterValue(
+                LaunchConfiguration('max_goals_per_request'), value_type=int),
             'minimum_length_m': LaunchConfiguration('minimum_length_m'),
             'maximum_length_m': LaunchConfiguration('maximum_length_m'),
             'refresh_period_sec': LaunchConfiguration('refresh_period_sec'),
@@ -149,8 +167,8 @@ def generate_launch_description():
             'max_follower_state_age_sec': LaunchConfiguration(
                 'max_follower_state_age_sec'),
             'action_name': 'compute_path_through_poses',
-            'reference_path_topic': '/ar/reference_path',
-            'reference_path_state_topic': '/ar/reference_path_state',
+            'reference_path_topic': LaunchConfiguration('reference_path_topic'),
+            'reference_path_state_topic': LaunchConfiguration('reference_path_state_topic'),
             'follower_state_topic': '/waypoint_follower/reference_state',
             'map_topic': map_topic,
             'keepout_required': ParameterValue(
@@ -203,6 +221,9 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument('map', default_value=''),
         DeclareLaunchArgument('map_topic', default_value='/map'),
+        DeclareLaunchArgument('reference_path_topic', default_value='/ar/reference_path'),
+        DeclareLaunchArgument(
+            'reference_path_state_topic', default_value='/ar/reference_path_state'),
         DeclareLaunchArgument(
             'keepout_filter_info_topic', default_value='/costmap_filter_info'),
         DeclareLaunchArgument(
@@ -220,6 +241,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument('waypoint_file', default_value=''),
         DeclareLaunchArgument('target_length_m', default_value='11.0'),
+        DeclareLaunchArgument('max_goals_per_request', default_value='0'),
         DeclareLaunchArgument('minimum_length_m', default_value='8.0'),
         DeclareLaunchArgument('maximum_length_m', default_value='15.0'),
         DeclareLaunchArgument('refresh_period_sec', default_value='3.0'),
@@ -230,6 +252,11 @@ def generate_launch_description():
         DeclareLaunchArgument('validity_sec', default_value='6.5'),
         DeclareLaunchArgument('max_follower_state_age_sec', default_value='2.5'),
         OpaqueFunction(function=_configure_selected_map),
+        # Register before starting any required process. Supervisor owns the
+        # whole launch and its retry delay; do not respawn individual nodes.
+        _shutdown_on_critical_exit(planner, 'planner_server'),
+        _shutdown_on_critical_exit(lifecycle, 'lifecycle_manager_reference_planner'),
+        _shutdown_on_critical_exit(requester, 'reference_path_request'),
         planner,
         lifecycle,
         requester,

@@ -115,15 +115,24 @@ while True:
     assert ready.startswith("READY ")
     encoder_pid = int(ready.split()[1])
     time.sleep(3.4)
+    encoder_group = os.getpgid(encoder_pid)
     os.killpg(process.pid, signal.SIGKILL)
     process.wait(timeout=5)
     assert process.returncode == -signal.SIGKILL
-    # The group kill included FFmpeg; no EOF finalization path was available.
+    assert encoder_group == process.pid
+    # SIGKILL reaches the group, but the two processes need not exit together.
+    # Wait for FFmpeg to exit before inspecting the completed fragments.
     process_state = Path(f"/proc/{encoder_pid}/stat")
-    if process_state.exists():
-        # Minimal containers may delay reaping an orphaned child. A zombie has
-        # no executing encoder, open output, or retained memory resources.
-        assert process_state.read_text(encoding="utf-8").split()[2] == "Z"
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            state = process_state.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            break
+        if state == "Z":
+            break
+        assert time.monotonic() < deadline, f"FFmpeg did not exit: state={state}"
+        time.sleep(0.02)
 
     metadata = _probe(destination)
     duration = float(metadata["format"]["duration"])

@@ -34,6 +34,7 @@ def fake_supervisor():
         _follower_timeout=2.5,
         _follower_process_grace=5.0,
         _process=FakeProcess(),
+        _close_child_state=lambda: None,
         _active_selection=active,
         _waypoint_status=SelectionStatus(
             active.waypoint_selection, 'waypoint_verified',

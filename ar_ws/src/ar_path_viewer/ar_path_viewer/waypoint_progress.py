@@ -319,6 +319,12 @@ class WaypointProgressGate:
             return 'FINAL WP DIRECT: --'
         return f'FINAL WP #{int(waypoint_number)} DIRECT: {float(distance_m):.1f} m'
 
+    def wait_evidence(self, now_ros_sec):
+        """Atomic route identity and hold snapshot for read-only wait UI."""
+        with self._lock:
+            hold = self._navigation_hold_status_locked(now_ros_sec)
+            return self._last_verified_view, hold
+
     @property
     def current_view(self) -> WaypointGoalView | None:
         with self._lock:

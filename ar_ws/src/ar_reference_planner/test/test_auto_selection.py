@@ -346,6 +346,8 @@ def test_supervisor_invalidates_before_start_switch_and_follower_stop(tmp_path):
         _process=Process(),
         _next_process_retry_at=0.0,
         _process_retry=3.0,
+        _close_child_state=lambda: None,
+        _open_child_state=lambda: events.append('open_private_topic') or '/private/state',
         _invalidate=lambda reason, force=False: events.append(
             ('invalidate', reason, force)
         ),
@@ -370,7 +372,8 @@ def test_supervisor_invalidates_before_start_switch_and_follower_stop(tmp_path):
     assert events[2] == (
         'invalidate', 'selection_change_in_progress', True
     )
-    assert events[3][0] == 'start'
+    assert events[3] == 'open_private_topic'
+    assert events[4][0] == 'start'
     fake._active_selection = first
     events.clear()
 
@@ -384,7 +387,8 @@ def test_supervisor_invalidates_before_start_switch_and_follower_stop(tmp_path):
     assert events[2] == (
         'invalidate', 'selection_change_in_progress', True
     )
-    assert events[3][0] == 'start'
+    assert events[3] == 'open_private_topic'
+    assert events[4][0] == 'start'
     fake._active_selection = second
     events.clear()
 
@@ -432,6 +436,10 @@ def test_dedicated_launch_has_no_manual_map_or_waypoint_argument():
     assert "DeclareLaunchArgument('map'" not in launch
     assert "DeclareLaunchArgument('waypoint_file'" not in launch
     assert "'reference_path_enabled': True" in launch
+    assert "DeclareLaunchArgument('map_topic', default_value='/map')" in launch
+    assert "DeclareLaunchArgument('map_frame', default_value='map')" in launch
+    assert "'map_topic': LaunchConfiguration('map_topic')" in launch
+    assert "'map_frame': LaunchConfiguration('map_frame')" in launch
     assert (
         "DeclareLaunchArgument('start_viewer', default_value='true')"
         in launch

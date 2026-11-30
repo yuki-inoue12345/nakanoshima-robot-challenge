@@ -1,9 +1,11 @@
 """Fail-closed selected-map and Keepout tests."""
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
 from ar_reference_planner.keepout_config import (
+    _map_data_sha256,
     KeepoutConfigurationError,
     MapSignature,
     params_with_keepout,
@@ -15,6 +17,7 @@ from ar_reference_planner.keepout_gate import (
     occupancy_data_sha256,
 )
 from ar_reference_planner.test_fixture import create_test_map_bundle
+from PIL import Image
 import pytest
 
 
@@ -230,3 +233,53 @@ def test_runtime_gate_rejects_stale_or_wrong_filter_data(change, expected):
 
     assert not gate.ready
     assert expected in gate.reason
+
+
+def test_occupancy_hash_retains_one_byte_per_value_for_buffer_fallbacks():
+    from array import array
+
+    values = [-1, 0, 60, 100]
+    expected = occupancy_data_sha256(values)
+    assert occupancy_data_sha256(array('b', values)) == expected
+    assert occupancy_data_sha256(array('h', values)) == expected
+    assert occupancy_data_sha256(array('i', values)) == expected
+    assert occupancy_data_sha256(
+        memoryview(array('b', [-1, 4, 0, 4, 60, 4, 100, 4]))[::2]
+    ) == expected
+
+
+def test_map_hash_preserves_all_shades_thresholds_and_row_order():
+    """Match scalar classification across stripe boundaries and strict ties."""
+    width, height = 256, 259
+    pixels = bytes((x + 17 * y) % 256 for y in range(height)
+                   for x in range(width))
+    image = Image.frombytes('L', (width, height), pixels)
+    for negate in (0, 1):
+        for free, occupied in ((0.196, 0.65), (0.0, 1.0),
+                               (64 / 255.0, 192 / 255.0),
+                               (1 - 192 / 255.0, 1 - 64 / 255.0)):
+            expected = bytearray()
+            for row in range(height - 1, -1, -1):
+                for pixel in pixels[row * width:(row + 1) * width]:
+                    shade = pixel / 255.0
+                    occupancy = shade if negate else 1.0 - shade
+                    expected.append(100 if occupancy > occupied else
+                                    0 if occupancy < free else 255)
+            metadata = {'negate': negate, 'free_thresh': free,
+                        'occupied_thresh': occupied}
+            digest = hashlib.sha256(expected).hexdigest()
+            assert _map_data_sha256(image, metadata) == digest
+            assert _map_data_sha256(image.convert('RGB'), metadata) == digest
+            assert _map_data_sha256(image.convert('RGBA'), metadata) == digest
+
+
+def test_map_hash_rejects_transparency_and_unsupported_mode():
+    """Keep the map identity verifier fail-closed for unsupported inputs."""
+    image = Image.new('RGBA', (2, 3), (255, 255, 255, 255))
+    image.putpixel((1, 2), (0, 0, 0, 254))
+    with pytest.raises(KeepoutConfigurationError, match='transparency'):
+        _map_data_sha256(image, {})
+    with pytest.raises(KeepoutConfigurationError, match='unsupported map mode'):
+        _map_data_sha256(image.convert('L'), {'mode': 'scale'})
+    with pytest.raises(KeepoutConfigurationError, match='thresholds'):
+        _map_data_sha256(image.convert('L'), {'free_thresh': 0.8})

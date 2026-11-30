@@ -345,3 +345,17 @@ def test_stale_tf_hold_is_cancelled_by_motion_and_bad_amcl():
     assert not monitor.status(
         freshness_confirmed=True, tf_pose=(0.0, 0.0, 0.0)
     ).stable
+
+
+def test_map_reset_discards_old_pose_and_tf_hold_without_changing_thresholds():
+    now = [10.0]
+    monitor = LocalizationMonitor(
+        thresholds(recovery_samples=1, recovery_sec=0.0), clock=lambda: now[0])
+    assert monitor.observe(observation(), 100.0).stable
+    monitor.reset_for_map()
+    assert monitor.receive_count == 1
+    assert monitor.status(freshness_confirmed=True, tf_pose=(0., 0., 0.)).state == LOCALIZING
+    now[0] += 1.0
+    # New map coordinates need not be close to the old map pose.
+    assert monitor.observe(observation(x=100., y=100., stamp=101.), 101.).stable
+    assert monitor.receive_count == 2

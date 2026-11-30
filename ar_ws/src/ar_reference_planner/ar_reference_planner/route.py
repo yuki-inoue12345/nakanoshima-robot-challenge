@@ -155,8 +155,15 @@ def select_horizon(route: Route, start_number: int, target_length_m: float) -> H
 
 def select_horizon_by_index(
         route: Route, start_index: int, safe_end_index: int,
-        target_length_m: float) -> Horizon:
-    """Select goals inside the follower-provided inclusive safety boundary."""
+        target_length_m: float, *, max_goals: int = 0) -> Horizon:
+    """
+    Select an ordered prefix inside the verified Follower boundary.
+
+    max_goals=0 preserves the original distance-based policy; a positive cap
+    is for isolated latency/coverage experiments only. No waypoint is skipped.
+    """
+    if type(max_goals) is not int or max_goals < 0:
+        raise ValueError('max_goals must be a non-negative integer')
     if not math.isfinite(target_length_m) or target_length_m <= 0.0:
         raise ValueError('target_length_m must be finite and positive')
     if not 0 <= start_index < len(route.waypoints):
@@ -168,6 +175,9 @@ def select_horizon_by_index(
         )
     end = _first_hairpin_end(route.waypoints, start_index, safe_end_index)
     reason = 'foldback_boundary' if end < safe_end_index else 'safe_section_end'
+    if max_goals and start_index + max_goals - 1 < end:
+        end = start_index + max_goals - 1
+        reason = 'experimental_goal_cap'
     return _select_horizon_range(
         route, start_index, end, target_length_m, reason
     )

@@ -8,6 +8,7 @@ from ar_reference_planner.route import (
     planar_path_length,
     prefix_pose_count,
     select_horizon,
+    select_horizon_by_index,
 )
 import pytest
 import yaml
@@ -90,3 +91,20 @@ def test_rejects_duplicate_waypoint_numbers(tmp_path):
 
     with pytest.raises(ValueError, match='duplicate'):
         load_route(str(path))
+
+
+def test_experimental_goal_cap_never_skips_waypoints_or_crosses_boundary(tmp_path):
+    route = load_route(str(_write_route(tmp_path, [
+        {'number': index + 1, 'x': float(index * 2), 'y': 0.0,
+         'angle_radians': 0.0}
+        for index in range(10)
+    ])))
+    baseline = select_horizon_by_index(route, 1, 9, 11.0)
+    assert baseline == select_horizon_by_index(route, 1, 9, 11.0, max_goals=0)
+    capped = select_horizon_by_index(route, 1, 9, 11.0, max_goals=4)
+    assert capped.waypoint_numbers == baseline.waypoint_numbers[:4]
+    assert capped.approximate_length_m == 8.0
+    assert capped.boundary_reason == 'experimental_goal_cap'
+    assert select_horizon_by_index(route, 1, 2, 11.0, max_goals=4).waypoint_numbers == (2, 3)
+    with pytest.raises(ValueError, match='max_goals'):
+        select_horizon_by_index(route, 1, 9, 11.0, max_goals=-1)

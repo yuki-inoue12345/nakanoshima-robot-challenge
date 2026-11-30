@@ -73,6 +73,34 @@ STATUSES = {
     "STOPPED": StatusDefinition("停止中（理由不明）", "STOPPED", "gray", 10),
 }
 
+
+# Secondary text restored from the agreed 2026-11-28 status banner.
+STATUS_DETAILS = {
+    "LOCALIZATION LOST": "現在位置を確認できません",
+    "MAP SWITCH FAILED": "地図・自己位置を確認",
+    "ELEVATOR FAULT": "移動状態を確認してください",
+    "LOCALIZATION UNSTABLE": "位置推定の信頼性が低下",
+    "TF UNAVAILABLE": "位置・向きを確認できません",
+    "PLANNER FAILED": "経路生成の失敗を確認",
+    "MAP SWITCHING": "新しい地図への切替待ち",
+    "ELEVATOR WAIT": "到着・開扉を待っています",
+    "ELEVATOR ACTIVE": "階移動処理を実行中",
+    "PERSON SEARCH": "探索処理を実行中",
+    "CROSSWALK WAIT": "横断歩道で待機しています",
+    "LOCALIZING": "位置推定の安定を待機",
+    "INITIAL POSE WAIT": "RVizで初期位置を確認",
+    "PATH STALE": "新しい経路が届いていません",
+    "NO PATH": "有効な経路を確認できません",
+    "REPLANNING": "新しい走行経路を待機",
+    "WP REACHED": "目標地点に到達しました",
+    "LOCALIZATION RECOVERED": "位置推定が安定しました",
+    "LOCALIZATION OK": "位置推定が安定しました",
+    "MAP SWITCH COMPLETE": "移動先の地図を確認",
+    "ELEVATOR COMPLETE": "移動先での走行準備",
+    "ROUTE COMPLETE": "経路の完了を確認",
+    "STOPPED": "停止理由を確認できません",
+}
+
 COLORS = {
     "red": ((40, 40, 250), (14, 14, 68)),
     "amber": ((20, 190, 245), (12, 40, 55)),
@@ -126,9 +154,10 @@ class StopMotionGate:
         self.clock = clock
         self._candidate_since = None
         self._last_update = None
+        self._last_source_stamp = None
         self._stopped_since = None
 
-    def update(self, linear_x, angular_z, now=None) -> bool:
+    def update(self, linear_x, angular_z, now=None, *, source_stamp=None) -> bool:
         now = self.clock() if now is None else float(now)
         try:
             linear_x, angular_z = float(linear_x), float(angular_z)
@@ -138,6 +167,34 @@ class StopMotionGate:
         if not math.isfinite(linear_x) or not math.isfinite(angular_z):
             self.clear()
             return False
+        if not math.isfinite(now):
+            self.clear()
+            return False
+        # Detect gaps in the input itself, even if no render callback polled
+        # is_stopped() while odometry was missing.
+        if self._last_update is not None and not (
+            0.0 <= now - self._last_update <= self.stale_sec
+        ):
+            self.clear()
+        if source_stamp is not None:
+            try:
+                source_stamp = float(source_stamp)
+            except (TypeError, ValueError):
+                self.clear()
+                return False
+            if not math.isfinite(source_stamp) or source_stamp <= 0.0:
+                self.clear()
+                return False
+            previous = self._last_source_stamp
+            if previous is not None:
+                gap = source_stamp - previous
+                if gap <= 0.0:
+                    # Repeated/out-of-order samples do not prove a stop.
+                    self.clear()
+                    return False
+                if gap > self.stale_sec:
+                    self.clear()
+            self._last_source_stamp = source_stamp
         self._last_update = now
         stationary = abs(linear_x) <= self.linear_mps and abs(angular_z) <= self.angular_rps
         if not stationary:
@@ -152,7 +209,12 @@ class StopMotionGate:
 
     def is_stopped(self, now=None) -> bool:
         now = self.clock() if now is None else float(now)
-        if self._last_update is None or now - self._last_update > self.stale_sec:
+        if self._last_update is None or not (
+            0.0 <= now - self._last_update <= self.stale_sec
+        ):
+            # A later odometry sample starts a new episode.  Do not carry a
+            # pre-dropout stop onset or elapsed time across missing evidence.
+            self.clear()
             return False
         return self._stopped_since is not None
 
@@ -160,8 +222,14 @@ class StopMotionGate:
         now = self.clock() if now is None else float(now)
         return now - self._stopped_since if self.is_stopped(now) else None
 
+    @property
+    def candidate_since(self) -> float | None:
+        """Expose the measured stop episode onset for snapshot pairing."""
+        return self._candidate_since
+
     def clear(self) -> None:
         self._candidate_since = self._last_update = self._stopped_since = None
+        self._last_source_stamp = None
 
 
 class ReplanningDisplayGate:
@@ -183,7 +251,7 @@ class ReplanningDisplayGate:
 
 
 class LocalizationStatusGate:
-    """Short initial/recovery notices; the existing warning stays authoritative."""
+    """Bounded stable-state notices timed from their first output frame."""
 
     def __init__(self, initial_sec=2.0, recovered_sec=3.0, clock=time.monotonic):
         self.initial_sec = float(initial_sec)
@@ -192,26 +260,47 @@ class LocalizationStatusGate:
         self._ever_stable = False
         self._was_stable = False
         self._notice = None
-        self._until = 0.0
+        self._pending_since = None
+        self._drawn_since = None
+        self._duration = 0.0
 
     def update(self, stable: bool, now=None) -> str | None:
         now = self.clock() if now is None else float(now)
         stable = bool(stable)
-        if stable and not self._was_stable:
+        if not stable:
+            self._notice = None
+            self._pending_since = None
+            self._drawn_since = None
+        elif not self._was_stable:
             self._notice = (
                 "LOCALIZATION RECOVERED" if self._ever_stable
                 else "LOCALIZATION OK"
             )
-            self._until = now + (
+            self._duration = (
                 self.recovered_sec if self._ever_stable else self.initial_sec
             )
+            self._pending_since = now
+            self._drawn_since = None
             self._ever_stable = True
         self._was_stable = stable
-        if not stable:
-            return None
-        if self._notice is not None and now <= self._until:
-            return self._notice
-        return None
+        if self._notice is not None:
+            # Match handoff notices: do not surface an old transition after
+            # an extended higher-priority banner or missing output.
+            if self._drawn_since is None:
+                expired = now - self._pending_since >= 8.0
+            else:
+                expired = now - self._drawn_since >= self._duration
+            if expired:
+                self._notice = None
+        return self._notice
+
+    def mark_drawn(self, key, now=None):
+        """Start once, only when this notice was selected in an output frame."""
+        now = self.clock() if now is None else float(now)
+        if (key is not None and key == self._notice
+                and self._was_stable and self._drawn_since is None
+                and 0.0 <= now - self._pending_since < 8.0):
+            self._drawn_since = now
 
 
 class OperatorUiRenderer:
@@ -223,21 +312,50 @@ class OperatorUiRenderer:
         self._status_cards = {}
         self._person_cards = {}
         for key, status in STATUSES.items():
-            self._status_cards[(key, False)] = self._status_card(status, False)
-            self._status_cards[(key, True)] = self._status_card(status, True)
+            self._status_cards[(key, False)] = self._status_card(status, False, STATUS_DETAILS[key])
+            self._status_cards[(key, True)] = self._status_card(status, True, STATUS_DETAILS[key])
         self._person_cards[False] = self._person_card(False)
         self._person_cards[True] = self._person_card(True)
 
     @staticmethod
-    def _status_card(status, compact):
+    def _status_card(status, compact, detail):
         width, height = 390, (48 if compact else 86)
         accent, background = COLORS[status.level]
         card = np.full((height, width, 3), background, np.uint8)
         cv2.rectangle(card, (1, 1), (width - 2, height - 2), accent, 2, cv2.LINE_AA)
         cv2.rectangle(card, (1, 1), (5, height - 2), accent, -1)
-        draw_localized_label(card, (48, 3, width - 8, 32 if compact else 48), status.japanese, status.english, accent, 22 if compact else 31)
+        cx, cy = (27, 21) if compact else (35, 32)
+        if status.level in ("red", "amber"):
+            rr = 11 if compact else 18
+            points = np.array(
+                [[cx, cy - rr], [cx - rr, cy + rr], [cx + rr, cy + rr]],
+                np.int32,
+            )
+            cv2.fillConvexPoly(card, points, accent, cv2.LINE_AA)
+            cv2.line(card, (cx, cy - rr // 3), (cx, cy + rr // 4),
+                     background, 3, cv2.LINE_AA)
+            cv2.circle(card, (cx, cy + rr // 2), 1, background, -1)
+        else:
+            rr = 10 if compact else 16
+            cv2.circle(card, (cx, cy), rr, accent, 2, cv2.LINE_AA)
+            cv2.putText(card, "+" if status.level == "green" else "i",
+                        (cx - 4, cy + 6), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55, accent, 2, cv2.LINE_AA)
+        x = 49 if compact else 65
+        draw_localized_label(
+            card, (x, 4, width - 9, 29 if compact else 43),
+            status.japanese, status.english, accent, 22 if compact else 31,
+        )
         if not compact:
-            cv2.putText(card, status.english, (50, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (215, 215, 215), 1, cv2.LINE_AA)
+            draw_localized_label(
+                card, (x, 44, width - 9, 65), detail,
+                "CHECK STATUS", (235, 235, 235), 16,
+            )
+        draw_localized_label(
+            card, (x, 29 if compact else 66, width - 9, height - 4),
+            status.english, status.english, (205, 205, 205),
+            11 if compact else 12,
+        )
         return card
 
     @staticmethod
@@ -270,29 +388,34 @@ class OperatorUiRenderer:
         cv2.putText(card, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, max(0.27, scale), color, 1, cv2.LINE_AA)
 
     def draw_mission(self, frame, mission: MissionDisplay | None, stop: StopDisplay | None = None, reserved=()) -> tuple[bool, bool]:
-        if mission is None or frame.shape != (480, 640, 3) or any(_overlap(MISSION_RECT, r) for r in reserved):
+        if frame.shape != (480, 640, 3):
             return False, False
-        valid = type(mission.passed) is int and type(mission.total) is int and 0 <= mission.passed <= mission.total and mission.total > 0
-        progress = f"{mission.passed} / {mission.total} WP" if valid else "-- / -- WP"
-        percent = int(100 * mission.passed / mission.total) if valid else None
-        next_text = f"NEXT WP #{mission.next_number}" if type(mission.next_number) is int else "NEXT WP --"
-        key = (progress, percent, next_text, _distance(mission.next_distance_m), _distance(mission.odom_distance_m, mission.odom_lower_bound), _elapsed(mission.elapsed_sec))
-        if key != self._mission_key:
-            card = self._card(MISSION_RECT, COLORS["green"][0])
-            self._put(card, "MISSION", 10, 15, (180, 180, 180), 0.37)
-            self._put(card, progress, 91, 16, max_width=150, scale=0.47)
-            self._put(card, "--%" if percent is None else f"{percent}%", 267, 16, COLORS["green"][0], 0.43, 50)
-            cv2.rectangle(card, (10, 22), (319, 26), (65, 65, 65), -1)
-            if percent:
-                cv2.rectangle(card, (10, 22), (10 + int(309 * percent / 100), 26), COLORS["green"][0], -1)
-            self._put(card, next_text + "  " + _distance(mission.next_distance_m), 10, 47, scale=0.49)
-            self._put(card, "ODOM " + _distance(mission.odom_distance_m, mission.odom_lower_bound), 10, 68, scale=0.38, max_width=190)
-            self._put(card, "TIME " + _elapsed(mission.elapsed_sec), 208, 68, scale=0.38, max_width=112)
-            self._mission_key, self._mission_card = key, card
-        x1, y1, x2, y2 = MISSION_RECT
-        frame[y1:y2, x1:x2] = self._mission_card
+        mission_drawn = False
+        if mission is not None and not any(
+            _overlap(MISSION_RECT, item) for item in reserved
+        ):
+            valid = type(mission.passed) is int and type(mission.total) is int and 0 <= mission.passed <= mission.total and mission.total > 0
+            progress = f"{mission.passed} / {mission.total} WP" if valid else "-- / -- WP"
+            percent = int(100 * mission.passed / mission.total) if valid else None
+            next_text = f"NEXT WP #{mission.next_number}" if type(mission.next_number) is int else "NEXT WP --"
+            key = (progress, percent, next_text, _distance(mission.next_distance_m), _distance(mission.odom_distance_m, mission.odom_lower_bound), _elapsed(mission.elapsed_sec))
+            if key != self._mission_key:
+                card = self._card(MISSION_RECT, COLORS["green"][0])
+                self._put(card, "MISSION", 10, 15, (180, 180, 180), 0.37)
+                self._put(card, progress, 91, 16, max_width=150, scale=0.47)
+                self._put(card, "--%" if percent is None else f"{percent}%", 267, 16, COLORS["green"][0], 0.43, 50)
+                cv2.rectangle(card, (10, 22), (319, 26), (65, 65, 65), -1)
+                if percent:
+                    cv2.rectangle(card, (10, 22), (10 + int(309 * percent / 100), 26), COLORS["green"][0], -1)
+                self._put(card, next_text + "  " + _distance(mission.next_distance_m), 10, 47, scale=0.49)
+                self._put(card, "ODOM " + _distance(mission.odom_distance_m, mission.odom_lower_bound), 10, 68, scale=0.38, max_width=190)
+                self._put(card, "TIME " + _elapsed(mission.elapsed_sec), 208, 68, scale=0.38, max_width=112)
+                self._mission_key, self._mission_card = key, card
+            x1, y1, x2, y2 = MISSION_RECT
+            frame[y1:y2, x1:x2] = self._mission_card
+            mission_drawn = True
         if stop is None or any(_overlap(STOP_RECT, r) for r in reserved):
-            return True, False
+            return mission_drawn, False
         stop_key = (_elapsed(stop.elapsed_sec), _distance(stop.odom_distance_m, stop.odom_lower_bound), stop.reason_japanese)
         if stop_key != self._stop_key:
             card = self._card(STOP_RECT, COLORS["amber"][0])
@@ -303,20 +426,29 @@ class OperatorUiRenderer:
             self._stop_key, self._stop_card = stop_key, card
         x1, y1, x2, y2 = STOP_RECT
         frame[y1:y2, x1:x2] = self._stop_card
-        return True, True
+        return mission_drawn, True
 
     def draw_status(self, frame, confirmed=(), reserved=(), person_search=False):
         key = select_status(confirmed)
-        # Dedicated search banner replaces the generic status card.
-        if person_search:
+        # Search is an operational blue notice, never a reason to hide a
+        # confirmed red fault. Other notices may yield to the dedicated
+        # search banner, preserving the established compact UI behavior.
+        person_search_visible = bool(
+            person_search
+            and (
+                key is None
+                or STATUSES[key].level != 'red'
+            )
+        )
+        if person_search_visible:
             key = None
         for rect, compact in ((STATUS_LARGE_RECT, False), (STATUS_COMPACT_RECT, True)):
             if any(_overlap(rect, item) for item in reserved):
                 continue
-            card = self._person_cards[compact] if person_search else (self._status_cards.get((key, compact)) if key else None)
+            card = self._person_cards[compact] if person_search_visible else (self._status_cards.get((key, compact)) if key else None)
             if card is None:
                 return key, None
             x1, y1, x2, y2 = rect
             frame[y1:y2, x1:x2] = card
-            return ("PERSON SEARCH" if person_search else key), rect
-        return ("PERSON SEARCH" if person_search else key), None
+            return ("PERSON SEARCH" if person_search_visible else key), rect
+        return ("PERSON SEARCH" if person_search_visible else key), None

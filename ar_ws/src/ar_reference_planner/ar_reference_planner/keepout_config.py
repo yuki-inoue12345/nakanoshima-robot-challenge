@@ -79,7 +79,6 @@ def _map_data_sha256(image: Image.Image, metadata: dict) -> str:
             )
     gray = image.convert('L')
     width, height = gray.size
-    pixels = gray.load()
     negate = int(metadata.get('negate', 0))
     if negate not in (0, 1):
         raise KeepoutConfigurationError('map negate must be 0 or 1')
@@ -89,21 +88,26 @@ def _map_data_sha256(image: Image.Image, metadata: dict) -> str:
         raise KeepoutConfigurationError(
             'map thresholds must satisfy 0 <= free < occupied <= 1'
         )
-    output = bytearray()
-    # nav_msgs/OccupancyGrid starts at the map's lower-left while image files
-    # start at the upper-left, so rows are reversed like nav2_map_server.
-    for row in range(height - 1, -1, -1):
-        for column in range(width):
-            shade = pixels[column, row] / 255.0
-            occupancy = shade if negate else 1.0 - shade
-            if occupancy > occupied:
-                value = 100
-            elif occupancy < free:
-                value = 0
-            else:
-                value = -1
-            output.append(value & 0xff)
-    return hashlib.sha256(output).hexdigest()
+    # Classify the 256 possible shades with the original float comparisons.
+    # Pillow applies the lookup table in native code. Hash bottom-up stripes
+    # to keep additional memory bounded even on very large static maps.
+    lut = []
+    for pixel in range(256):
+        shade = pixel / 255.0
+        occupancy = shade if negate else 1.0 - shade
+        if occupancy > occupied:
+            lut.append(100)
+        elif occupancy < free:
+            lut.append(0)
+        else:
+            lut.append(255)  # signed int8 unknown (-1)
+    digest = hashlib.sha256()
+    for bottom in range(height, 0, -256):
+        top = max(0, bottom - 256)
+        stripe = gray.crop((0, top, width, bottom))
+        stripe = stripe.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        digest.update(stripe.point(lut).tobytes())
+    return digest.hexdigest()
 
 
 def load_map_signature(yaml_path: str | Path) -> MapSignature:

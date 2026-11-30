@@ -504,11 +504,10 @@ class CostmapAlertHistory:
 
 
 class CostmapAlertHistoryGate:
-    """Keep a short, explicitly historical notice without extending danger.
+    """Display-only minimum hold, measured from the first output frame.
 
-    This state is never returned as a current ``CostmapAlert`` and must not be
-    used by semantic evaluation or robot control.  Goal identity changes and
-    invalid identities clear it immediately.
+    Current hazard evaluation is independent. Never extend a continuous
+    event's hold on repeated samples or label missing evidence as live.
     """
 
     _HAZARD_KINDS = {"nearby", "lethal_path", "high_path", "forward"}
@@ -518,14 +517,22 @@ class CostmapAlertHistoryGate:
         if not math.isfinite(self.duration_sec) or self.duration_sec <= 0.0:
             raise ValueError("alert history duration must be finite and positive")
         self.clock = clock
-        self._alert: CostmapAlert | None = None
-        self._last_active = 0.0
-        self._identity: tuple | None = None
+        self.clear()
 
     def clear(self) -> None:
-        self._alert = None
-        self._last_active = 0.0
-        self._identity = None
+        self._alert: CostmapAlert | None = None
+        self._first_drawn: float | None = None
+        self._identity: tuple | None = None
+        self._active = False
+        self._confirmed_end = False
+
+    def mark_drawn(self, alert: CostmapAlert | None) -> None:
+        """Call only after a live-alert frame survives the output barrier."""
+        if (alert is not None and self._active and self._alert == alert
+                and self._first_drawn is None):
+            now = float(self.clock())
+            if math.isfinite(now):
+                self._first_drawn = now
 
     def update(
         self,
@@ -535,7 +542,7 @@ class CostmapAlertHistoryGate:
         goal_identity: tuple | None,
     ) -> CostmapAlertHistory | None:
         now = float(self.clock())
-        if goal_identity is None:
+        if goal_identity is None or not math.isfinite(now):
             self.clear()
             return None
         identity = tuple(goal_identity)
@@ -546,18 +553,24 @@ class CostmapAlertHistoryGate:
             active_alert is not None
             and active_alert.kind in self._HAZARD_KINDS
         ):
+            if (self._alert is None or self._alert.kind != active_alert.kind
+                    or self._confirmed_end):
+                self._first_drawn = None
             self._alert = active_alert
-            self._last_active = now
+            self._active = True
+            self._confirmed_end = False
             return None
-        if self._alert is None:
+        self._active = False
+        if evaluation_status == "cleared":
+            self._confirmed_end = True
+        if self._alert is None or self._first_drawn is None:
             return None
-        age = now - self._last_active
-        if not math.isfinite(age) or age < 0.0 or age > self.duration_sec:
+        age = now - self._first_drawn
+        limit = min(self.duration_sec, (
+            2.5 if self._alert.kind in ("nearby", "lethal_path") else 2.0
+        ))
+        if not math.isfinite(age) or age < 0.0 or age >= limit:
             self.clear()
             return None
-        status = (
-            "CLEARED"
-            if evaluation_status == "cleared"
-            else "UNCONFIRMED"
-        )
+        status = "CLEARED" if evaluation_status == "cleared" else "UNCONFIRMED"
         return CostmapAlertHistory(self._alert, age, status)

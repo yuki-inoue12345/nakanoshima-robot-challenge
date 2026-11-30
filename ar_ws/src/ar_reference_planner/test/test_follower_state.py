@@ -396,3 +396,63 @@ def test_atomic_reference_message_binds_path_to_follower_identity(tmp_path):
     assert message.final_waypoint_number == route.waypoints[-1].number
     assert message.final_waypoint_position.x == route.waypoints[-1].x
     assert message.final_waypoint_position.y == route.waypoints[-1].y
+
+
+def test_recovered_environment_does_not_revive_canceled_result():
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 4
+    node._active_state_identity = node._state_identity = ('same',)
+    node._active_state_snapshot = object()
+    node._request_started = monotonic()
+    node._request_timed_out = False
+    node._goal_handle = None
+    node._follower_state = None
+    node._keepout_gate = SimpleNamespace(ready=True)
+    node._cancel_environment_request()  # invalidation before goal ACK
+    events = []
+    node._invalidate = lambda reason: events.append(reason)
+    node._finish_cycle = lambda now, immediate=False: events.append(immediate)
+    node._result(SimpleNamespace(result=lambda: SimpleNamespace(result=object())), 4)
+    assert events == [
+        'invalidated_result_rejected generation=4 reason=environment_changed',
+        True,
+    ]
+
+
+def test_late_goal_ack_canceled_even_when_follower_identity_returns():
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 4
+    node._active_state_identity = ('old',)
+    node._state_identity = ('new',)
+    node._request_timed_out = False
+    node._goal_handle = None
+    node._cancel_requested_generation = None
+    node._cancel_outdated_request()
+    node._state_identity = ('old',)
+    calls = []
+    handle = SimpleNamespace(
+        accepted=True,
+        cancel_goal_async=lambda: calls.append('cancel'),
+        get_result_async=lambda: SimpleNamespace(add_done_callback=lambda cb: None),
+    )
+    node._goal_response(SimpleNamespace(result=lambda: handle), 4)
+    assert calls == ['cancel']
+    assert node._active_generation == 4
+    assert node._request_invalidated == 'follower_changed'
+
+
+def test_bad_then_good_map_between_ticks_cannot_revive_request():
+    node = ReferencePathRequestNode.__new__(ReferencePathRequestNode)
+    node._active_generation = 3
+    node._goal_handle = None
+    gate = SimpleNamespace(ready=True, reason='map_content_mismatch')
+    gate.observe_map = lambda good: setattr(gate, 'ready', good)
+    node._keepout_gate = gate
+    reasons = []
+    node._invalidate = reasons.append
+    node._observe_map(False)
+    node._observe_map(True)
+    assert gate.ready
+    assert node._active_generation == 3
+    assert node._request_invalidated == 'environment_changed'
+    assert reasons == ['keepout_not_ready reason=map_content_mismatch']

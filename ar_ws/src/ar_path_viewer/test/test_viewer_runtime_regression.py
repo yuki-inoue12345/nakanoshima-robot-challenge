@@ -966,6 +966,283 @@ def test_pause_suppresses_direction_guidance_on_the_next_frame(monkeypatch):
     assert guidance_values[-1] is None
 
 
+def test_live_map_change_clears_map_bound_ui_but_preserves_mission_meter(
+    monkeypatch,
+):
+    rendered_statuses = []
+
+    def render(image, segments, state, *args, **kwargs):
+        rendered_statuses.append(kwargs.get('operator_statuses'))
+        return image.copy()
+
+    monkeypatch.setattr(viewer_node, 'render_frame', render)
+    fake = make_viewer()
+    fake._operation_mode = 'autonomous'
+    fake._reference_enabled = True
+    fake._reference_gate = ReferencePathGate(clock=lambda: 10.0)
+    fake._map_transition_pending = False
+    fake._map_selection_subscription = object()
+    fake._map_transition_previous_identity = None
+    fake._mission_last_view = None
+    fake._mission_start_index = None
+    fake._mission_ui_cached = None
+    fake._stop_candidate_distance = None
+    fake._stop_ui_distance = None
+    fake._autonomous_session_identity = ('a' * 64, 8)
+    fake._mission_started_monotonic = 5.0
+    fake._session_distance_meter.observe(0.0, 0.0, 1.0)
+    fake._session_distance_meter.observe(0.1, 0.0, 1.1)
+    fake._session_distance_meter.observe(0.2, 0.0, 1.2)
+    old_distance = fake._session_distance_meter.total_m()
+    assert old_distance == pytest.approx(0.2)
+    viewer_node.ArPathViewerNode._on_reference_follower_state(
+        fake, reference_follower_message(route='a' * 64, generation=4)
+    )
+    viewer_node.ArPathViewerNode._on_path(
+        fake, path_message(((0.0, 0.0, 0.0), (2.0, 0.0, 0.0)))
+    )
+
+    invalid = reference_path_message(
+        (), stamp=99.0, valid=False,
+        reason='live_map_geometry_mismatch actual=A expected=B',
+    )
+    invalid.planner_generation = 2
+    viewer_node.ArPathViewerNode._on_map_selection_state(fake, invalid)
+
+    assert fake._map_transition_pending
+    assert fake._path_store.snapshot() is None
+    assert fake._waypoint_progress_gate.current_view is None
+    assert fake._mission_last_view is None
+    assert fake._session_distance_meter.total_m() == pytest.approx(old_distance)
+    assert fake._mission_started_monotonic == 5.0
+    viewer_node.ArPathViewerNode._tick(fake)
+    assert 'MAP SWITCHING' in rendered_statuses[-1]
+    assert 'NO PATH' not in rendered_statuses[-1]
+    # Late old-map /plan samples cannot repopulate the green route cache.
+    viewer_node.ArPathViewerNode._on_path(
+        fake, path_message(((0.0, 0.0, 0.0), (9.0, 0.0, 0.0)))
+    )
+    assert fake._path_store.snapshot() is None
+
+    new_follower = reference_follower_message(
+        route='b' * 64, generation=5, index=2
+    )
+    viewer_node.ArPathViewerNode._on_reference_follower_state(
+        fake, new_follower
+    )
+    assert fake._map_transition_pending
+    assert fake._session_distance_meter.total_m() == pytest.approx(old_distance)
+    valid = reference_path_message(
+        ((0.0, 0.0, 0.0), (2.0, 0.0, 0.0)),
+        route='b' * 64, generation=5, index=2,
+    )
+    viewer_node.ArPathViewerNode._on_reference_path_state(fake, valid)
+    # A valid reference result is not sufficient to prove the new map.
+    assert fake._map_transition_pending
+    assert fake._reference_gate.metadata is None
+    ready = reference_path_message(
+        (), stamp=99.5, route='b' * 64, generation=5, index=2,
+    )
+    ready.planner_generation = 2
+    viewer_node.ArPathViewerNode._on_map_selection_state(fake, ready)
+    assert not fake._map_transition_pending
+    assert fake._mission_start_index == 2
+    assert fake._session_distance_meter.total_m() == pytest.approx(old_distance)
+    assert fake._mission_started_monotonic == 5.0
+
+    # Even if the reference Planner subsequently fails, a fresh real /plan
+    # can be accepted. A delayed pre-barrier /plan cannot revive old data.
+    viewer_node.ArPathViewerNode._on_reference_path_state(
+        fake, reference_path_message((), valid=False, reason='planning_failed')
+    )
+    old_path = path_message(((0., 0., 0.), (9., 0., 0.)), stamp=99.4)
+    viewer_node.ArPathViewerNode._on_path(fake, old_path)
+    assert fake._path_store.snapshot() is None
+    new_path = path_message(((0., 0., 0.), (2., 0., 0.)), stamp=100.0)
+    viewer_node.ArPathViewerNode._on_path(fake, new_path)
+    snapshot = fake._path_store.snapshot()
+    assert snapshot is not None
+    viewer_node.ArPathViewerNode._on_path(fake, old_path)
+    assert fake._path_store.snapshot() is snapshot
+    assert not viewer_node.ArPathViewerNode._map_data_allowed(fake, 99.4)
+    assert viewer_node.ArPathViewerNode._map_data_allowed(fake, 100.0)
+
+
+def test_map_selection_ready_before_follower_ignores_old_route():
+    fake = make_viewer()
+    fake._operation_mode = 'autonomous'
+    fake._reference_enabled = True
+    fake._reference_gate = ReferencePathGate(clock=lambda: 10.0)
+    fake._map_selection_subscription = object()
+    invalid = reference_path_message((), stamp=98.0, valid=False,
+                                     reason='live_map_content_mismatch')
+    invalid.planner_generation = 2
+    viewer_node.ArPathViewerNode._on_map_selection_state(fake, invalid)
+    ready = reference_path_message((), stamp=99.0, route='b' * 64)
+    ready.planner_generation = 2
+    viewer_node.ArPathViewerNode._on_map_selection_state(fake, ready)
+    assert fake._map_transition_pending
+    viewer_node.ArPathViewerNode._on_reference_follower_state(
+        fake, reference_follower_message(route='a' * 64))
+    assert fake._map_transition_pending
+    assert fake._autonomous_session_identity is None
+    viewer_node.ArPathViewerNode._on_reference_follower_state(
+        fake, reference_follower_message(route='b' * 64))
+    assert not fake._map_transition_pending
+    assert fake._autonomous_session_identity == ('b' * 64, 8)
+    # An old durable map-wait sample cannot re-open a completed transition.
+    viewer_node.ArPathViewerNode._on_map_selection_state(fake, invalid)
+    assert not fake._map_transition_pending
+
+
+def test_map_selection_detects_missed_invalid_epoch():
+    fake = make_viewer()
+    fake._operation_mode = 'autonomous'
+    fake._reference_enabled = True
+    fake._reference_gate = ReferencePathGate(clock=lambda: 10.0)
+    first = reference_path_message((), stamp=98.0)
+    first.planner_generation = 1
+    viewer_node.ArPathViewerNode._on_map_selection_state(fake, first)
+    assert not getattr(fake, '_map_transition_pending', False)
+    viewer_node.ArPathViewerNode._on_path(
+        fake, path_message(((0., 0., 0.), (9., 0., 0.)), stamp=98.5))
+    second = reference_path_message((), stamp=99.0, route='b' * 64)
+    second.planner_generation = 2
+    viewer_node.ArPathViewerNode._on_map_selection_state(fake, second)
+    assert fake._map_transition_pending
+    assert fake._path_store.snapshot() is None
+    viewer_node.ArPathViewerNode._on_reference_follower_state(
+        fake, reference_follower_message(route='b' * 64))
+    assert not fake._map_transition_pending
+
+
+def test_first_route_during_map_wait_starts_a_new_odom_session():
+    fake = make_viewer()
+    fake._operation_mode = 'autonomous'
+    fake._map_transition_pending = True
+    fake._autonomous_session_identity = None
+    fake._mission_started_monotonic = None
+    fake._route_completion = None
+    fake._session_distance_meter.observe(0.0, 0.0, 1.0)
+    fake._session_distance_meter.observe(0.1, 0.0, 1.1)
+    fake._session_distance_meter.observe(0.2, 0.0, 1.2)
+    assert fake._session_distance_meter.total_m() == pytest.approx(0.2)
+
+    viewer_node.ArPathViewerNode._update_autonomous_travel_session(
+        fake,
+        reference_follower_message(route='b' * 64, generation=5, index=2),
+    )
+
+    assert fake._session_distance_meter.total_m() is None
+    assert fake._session_distance_meter.diagnostics()['observed_m'] == 0.0
+    assert fake._mission_started_monotonic is not None
+
+
+def test_late_viewer_treats_map_route_wait_as_map_transition():
+    fake = make_viewer()
+    fake._operation_mode = 'autonomous'
+    fake._map_transition_pending = False
+    fake._reference_enabled = True
+    fake._reference_gate = ReferencePathGate(clock=lambda: 10.0)
+    fake._map_transition_previous_identity = None
+    fake._mission_last_view = None
+    fake._mission_start_index = None
+    fake._mission_ui_cached = None
+    fake._stop_candidate_distance = None
+    fake._stop_ui_distance = None
+
+    viewer_node.ArPathViewerNode._on_reference_path_state(
+        fake,
+        reference_path_message(
+            (), valid=False,
+            reason='waiting_for_follower_route_after_map_change',
+        ),
+    )
+
+    assert fake._map_transition_pending
+    assert fake._waypoint_progress_gate.current_view is None
+
+
+def test_confirmed_physical_stop_is_shown_during_active_path(monkeypatch):
+    captured = []
+
+    def render(image, segments, state, *args, **kwargs):
+        captured.append((state, kwargs.get('mission_display'),
+                         kwargs.get('stop_display')))
+        return image.copy()
+
+    class StoppedGate:
+        candidate_since = 10.0
+
+        def is_stopped(self):
+            return True
+
+        def elapsed(self):
+            return 1.25
+
+    monkeypatch.setattr(viewer_node, 'render_frame', render)
+    fake = make_viewer()
+    fake._operation_mode = 'autonomous'
+    fake._map_transition_pending = False
+    fake._mission_started_monotonic = 8.0
+    fake._mission_start_index = 1
+    fake._mission_last_view = None
+    fake._mission_ui_cached = None
+    fake._mission_ui_last_update = 0.0
+    fake._stop_motion_gate = StoppedGate()
+    fake._stop_candidate_distance = fake._session_distance_meter.live_snapshot()
+    fake._stop_ui_distance = None
+    viewer_node.ArPathViewerNode._on_reference_follower_state(
+        fake, reference_follower_message()
+    )
+    viewer_node.ArPathViewerNode._on_path(
+        fake, path_message(((0.1, 0.0, 0.0), (3.0, 0.0, 0.0)))
+    )
+
+    viewer_node.ArPathViewerNode._tick(fake)
+
+    assert captured[-1][0] in ('ACTIVE', 'PATH OUT OF VIEW')
+    assert captured[-1][1] is not None
+    assert captured[-1][2] is not None
+    assert captured[-1][2].elapsed_sec == pytest.approx(1.25)
+
+
+def test_confirmed_stop_remains_visible_when_mission_progress_is_stale(
+    monkeypatch,
+):
+    captured = []
+
+    def render(image, segments, state, *args, **kwargs):
+        captured.append((kwargs.get('mission_display'),
+                         kwargs.get('stop_display')))
+        return image.copy()
+
+    class StoppedGate:
+        candidate_since = 10.0
+
+        def is_stopped(self):
+            return True
+
+        def elapsed(self):
+            return 1.5
+
+    monkeypatch.setattr(viewer_node, 'render_frame', render)
+    fake = make_viewer()
+    fake._operation_mode = 'autonomous'
+    fake._mission_started_monotonic = 8.0
+    fake._mission_last_view = None
+    fake._stop_motion_gate = StoppedGate()
+    fake._stop_candidate_distance = fake._session_distance_meter.live_snapshot()
+    fake._stop_ui_distance = None
+    fake._waypoint_progress_gate.clear('follower_state_stale')
+
+    viewer_node.ArPathViewerNode._tick(fake)
+
+    assert captured[-1][0] is None
+    assert captured[-1][1] is not None
+    assert captured[-1][1].elapsed_sec == pytest.approx(1.5)
+
+
 def test_verified_rotation_bypasses_redundant_path_direction_debounce(monkeypatch):
     guidance_values = []
 

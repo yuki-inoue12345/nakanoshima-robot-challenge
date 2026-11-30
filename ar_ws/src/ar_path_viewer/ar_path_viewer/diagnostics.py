@@ -46,6 +46,10 @@ class DiagnosticReporter:
         self._camera_callback_duration_sec = deque(maxlen=200)
         self._camera_callback_copy_duration_sec = deque(maxlen=200)
         self._camera_consumer_copy_duration_sec = deque(maxlen=200)
+        self._camera_callback_to_consumer_sec = deque(maxlen=200)
+        self.camera_timer_no_frame_count = 0
+        self._camera_counter_previous = None
+        self._camera_gui_counter_previous = None
         self._camera_tick_interval_sec = deque(maxlen=200)
         self._camera_tick_duration_sec = deque(maxlen=200)
         self._camera_pre_render_duration_sec = deque(maxlen=200)
@@ -330,6 +334,7 @@ class DiagnosticReporter:
         recording_output_frames: int = 0,
         recording_duplicate_frames: int = 0,
         recording_writer_metrics=None,
+        source_counter_supplier=None,
     ) -> None:
         """Expose bounded camera/synchronization progress for field logs."""
         self.camera_read_count += 1
@@ -365,6 +370,10 @@ class DiagnosticReporter:
         self._append_camera_metric(
             self._camera_consumer_copy_duration_sec,
             getattr(source_metrics, "consumer_copy_duration_sec", None),
+        )
+        self._append_camera_metric(
+            self._camera_callback_to_consumer_sec,
+            getattr(source_metrics, "callback_to_consumer_sec", None),
         )
         self._append_camera_metric(
             self._camera_tick_interval_sec, tick_interval_sec
@@ -412,6 +421,16 @@ class DiagnosticReporter:
                 )
             self._camera_previous_source_stamp = source_stamp
         self.camera_source_gap_frames += sequence_gap
+        # The interval gate must precede sorting/formatting, resource reads,
+        # and writer/GUI snapshots. Counters and bounded samples above are
+        # always accumulated, including when a line is not due.
+        report_now = self.clock()
+        previous_log = self._last_emitted.get("camera_pipeline")
+        if not self.enabled or (
+            previous_log is not None
+            and report_now - previous_log < self.min_interval_sec
+        ):
+            return
         level = "info" if read_success else "warning"
         usable_rate = (
             100.0 * self.camera_timestamp_usable_count
@@ -475,6 +494,30 @@ class DiagnosticReporter:
         )
         source_fps = self._rate_from_intervals(self._camera_source_interval_sec)
         gui_new_fps = self._rate_from_intervals(gui_new_intervals)
+        wall_detail = ""
+        previous_log = self._last_emitted.get("camera_pipeline")
+        if self.enabled and (previous_log is None or
+                             resource_now - previous_log >= self.min_interval_sec):
+            source_counts = (source_counter_supplier()
+                             if source_counter_supplier is not None else None)
+            gui_counts = (resource_now, gui_new_count)
+            source_rates = self._counter_rates(
+                self._camera_counter_previous, source_counts, 4)
+            gui_rates = self._counter_rates(
+                self._camera_gui_counter_previous, gui_counts, 1)
+            self._camera_counter_previous = source_counts
+            self._camera_gui_counter_previous = gui_counts
+            wall_detail = (
+                f" ros_callback_wall_fps={source_rates[0]}"
+                f" ros_accepted_wall_fps={source_rates[1]}"
+                f" ros_consumed_wall_fps={source_rates[2]}"
+                f" ros_overwritten_wall_hz={source_rates[3]}"
+                f" gui_new_wall_fps={gui_rates[0]}"
+                f" timer_no_frame_total={self.camera_timer_no_frame_count}"
+                " callback_to_consumer_ms="
+                f"{self._camera_metric_summary(self._camera_callback_to_consumer_sec)}"
+                f" ffmpeg_pid={getattr(recording_writer_metrics, 'process_pid', None)}"
+            )
         writer_detail = ""
         if recording_writer_metrics is not None:
             writer_detail = (
@@ -546,9 +589,22 @@ class DiagnosticReporter:
             f"process_rss_mib={float(self._resource_sample['rss_mib']):.1f} "
             f"process_threads={int(self._resource_sample['threads'])} "
             f"mode={mode} timestamp_reason={timestamp_reason}"
-            f"{source_detail}{writer_detail}",
+            f"{source_detail}{writer_detail}{wall_detail}",
             force=self.camera_read_count == 1,
         )
+
+    @staticmethod
+    def _counter_rates(previous, current, count):
+        unavailable = ("unavailable",) * count
+        if previous is None or current is None:
+            return unavailable
+        interval = current[0] - previous[0]
+        if interval <= 0.0 or any(b < a for a, b in zip(previous[1:], current[1:])):
+            return unavailable
+        return tuple(f"{(b-a)/interval:.2f}" for a, b in zip(previous[1:], current[1:]))
+
+    def camera_timer_no_frame(self) -> None:
+        self.camera_timer_no_frame_count += 1
 
     def camera_frame_presented(
         self,

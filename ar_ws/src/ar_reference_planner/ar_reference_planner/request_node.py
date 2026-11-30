@@ -42,6 +42,7 @@ class ReferencePathRequestNode(Node):
         super().__init__('reference_path_request')
         self.declare_parameter('waypoint_file', '')
         self.declare_parameter('target_length_m', 11.0)
+        self.declare_parameter('max_goals_per_request', 0)
         self.declare_parameter('minimum_length_m', 8.0)
         self.declare_parameter('maximum_length_m', 15.0)
         self.declare_parameter('map_frame', 'map')
@@ -82,6 +83,9 @@ class ReferencePathRequestNode(Node):
         if not waypoint_file:
             raise ValueError('waypoint_file is required')
         self._target_length = float(self.get_parameter('target_length_m').value)
+        self._max_goals = int(self.get_parameter('max_goals_per_request').value)
+        if self._max_goals < 0:
+            raise ValueError('max_goals_per_request must be non-negative')
         self._minimum_length = float(self.get_parameter('minimum_length_m').value)
         self._maximum_length = float(self.get_parameter('maximum_length_m').value)
         self._refresh_period = float(self.get_parameter('refresh_period_sec').value)
@@ -144,15 +148,15 @@ class ReferencePathRequestNode(Node):
         self._publisher = self.create_publisher(
             Path, str(self.get_parameter('reference_path_topic').value), qos
         )
-        self._state_publisher = self.create_publisher(
-            ReferencePathState,
-            str(self.get_parameter('reference_path_state_topic').value),
-            qos,
-        )
         state_qos = QoSProfile(
             depth=1,
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self._state_publisher = self.create_publisher(
+            ReferencePathState,
+            str(self.get_parameter('reference_path_state_topic').value),
+            state_qos,
         )
         self._state_subscription = self.create_subscription(
             WaypointFollowerState,
@@ -163,7 +167,7 @@ class ReferencePathRequestNode(Node):
         self._map_subscription = self.create_subscription(
             OccupancyGrid,
             str(self.get_parameter('map_topic').value),
-            self._keepout_gate.observe_map,
+            self._observe_map,
             state_qos,
         )
         self._mask_subscription = None
@@ -176,13 +180,13 @@ class ReferencePathRequestNode(Node):
             self._mask_subscription = self.create_subscription(
                 OccupancyGrid,
                 mask_topic,
-                self._keepout_gate.observe_mask,
+                self._observe_mask,
                 state_qos,
             )
             self._filter_info_subscription = self.create_subscription(
                 CostmapFilterInfo,
                 filter_info_topic,
-                self._keepout_gate.observe_filter_info,
+                self._observe_filter_info,
                 state_qos,
             )
             self._keepout_state_clients = {
@@ -219,6 +223,7 @@ class ReferencePathRequestNode(Node):
         self._request_started = None
         self._goal_handle = None
         self._cancel_requested_generation = None
+        self._request_invalidated = None
         self._request_timed_out = False
         self._active_state_identity = None
         self._active_state_snapshot = None
@@ -231,6 +236,9 @@ class ReferencePathRequestNode(Node):
         self._one_shot_finished = False
         self._stale_cleared = False
         self._unavailable_reason = None
+        self._invalid_published_total = 0
+        self._invalid_suppressed_total = 0
+        self._invalid_summary_at = monotonic()
         self._timer = self.create_timer(0.1, self._tick)
         # Clear any value retained by an already-running consumer before the
         # new planner has produced its first valid result.
@@ -300,6 +308,7 @@ class ReferencePathRequestNode(Node):
             snapshot.next_index,
             snapshot.safe_end_index,
             self._target_length,
+            max_goals=getattr(self, '_max_goals', 0),
         )
         self._one_shot_finished = False
         self._next_request_at = monotonic()
@@ -334,6 +343,8 @@ class ReferencePathRequestNode(Node):
         """Cancel but retain ownership until the sole outstanding request resolves."""
         if self._active_state_identity == self._state_identity:
             return
+        if self._active_generation is not None:
+            self._request_invalidated = 'follower_changed'
         self._cancel_active_request('outdated_reference_cancel_failed')
 
     def _cancel_active_request(self, failure_reason: str) -> bool:
@@ -371,13 +382,25 @@ class ReferencePathRequestNode(Node):
 
     def _tick(self) -> None:
         now = monotonic()
+        self._log_invalid_summary(now)
         self._query_planner_state(now)
         self._query_keepout_states(now)
         if not self._keepout_gate.ready:
             self._invalidate(
                 f'keepout_not_ready reason={self._keepout_gate.reason}')
             self._cancel_environment_request()
+            self._handle_request_timeout(now)
             return
+        if (
+            not getattr(self, '_available', False)
+            and str(getattr(self, '_unavailable_reason', '') or '').startswith(
+                'keepout_not_ready reason='
+            )
+        ):
+            # The authoritative environment fault has recovered.  Permit the
+            # next independently evaluated reason to be published; do not
+            # claim validity until a complete new plan succeeds.
+            self._unavailable_reason = None
         if self._follower_state is not None:
             state_error = self._state_error(self._follower_state)
             if state_error:
@@ -393,6 +416,9 @@ class ReferencePathRequestNode(Node):
             self._invalidate('reference_path_expired')
             self._stale_cleared = True
         if self._follower_state is None or self._horizon is None:
+            self._invalidate(
+                'follower_state_unavailable reason=waiting_for_follower_state'
+            )
             return
         if not self._planner_active:
             self._invalidate('reference_planner_not_active')
@@ -410,8 +436,29 @@ class ReferencePathRequestNode(Node):
             return
         self._send_request(now)
 
+    def _observe_map(self, message) -> None:
+        self._keepout_gate.observe_map(message)
+        self._invalidate_environment_if_unready()
+
+    def _observe_mask(self, message) -> None:
+        self._keepout_gate.observe_mask(message)
+        self._invalidate_environment_if_unready()
+
+    def _observe_filter_info(self, message) -> None:
+        self._keepout_gate.observe_filter_info(message)
+        self._invalidate_environment_if_unready()
+
+    def _invalidate_environment_if_unready(self) -> None:
+        # A bad sample followed by a good one between timer ticks must still
+        # permanently invalidate an in-flight plan using the old evidence.
+        if not self._keepout_gate.ready:
+            self._invalidate(f'keepout_not_ready reason={self._keepout_gate.reason}')
+            self._cancel_environment_request()
+
     def _cancel_environment_request(self) -> None:
         """Cancel a result that can no longer be tied to the selected map."""
+        if self._active_generation is not None:
+            self._request_invalidated = 'environment_changed'
         self._cancel_active_request('environment_reference_cancel_failed')
 
     def _query_keepout_states(self, now: float) -> None:
@@ -482,8 +529,7 @@ class ReferencePathRequestNode(Node):
                     f'server={server} {detail}'
                 )
         if not active:
-            self._invalidate(
-                f'keepout_not_ready reason={self._keepout_gate.reason}')
+            self._invalidate_environment_if_unready()
 
     def _log_keepout_transport(
         self, server: str, now: float, detail: str
@@ -492,6 +538,8 @@ class ReferencePathRequestNode(Node):
         evidence = self._keepout_lifecycle_evidence[server]
         active = evidence.active(now)
         self._keepout_gate.set_lifecycle(server, active)
+        if not active:
+            self._invalidate_environment_if_unready()
         age = evidence.age(now)
         age_text = 'never' if age is None else f'{age:.3f}'
         diagnostic = f'transport {detail} active={active}'
@@ -560,6 +608,7 @@ class ReferencePathRequestNode(Node):
         self._request_started = now
         self._goal_handle = None
         self._cancel_requested_generation = None
+        self._request_invalidated = None
         self._request_timed_out = False
         self.get_logger().info(
             'reference_plan_request '
@@ -568,6 +617,8 @@ class ReferencePathRequestNode(Node):
             f'next_index={state.next_index} '
             f'goal_generation={state.goal_generation} '
             f'waypoints={list(self._horizon.waypoint_numbers)} '
+            f'goal_count={len(self._horizon.goals)} '
+            f'horizon_boundary={self._horizon.boundary_reason} '
             f'requested_at={self.get_clock().now().nanoseconds / 1e9:.9f}'
         )
         future = self._action.send_goal_async(request)
@@ -601,6 +652,8 @@ class ReferencePathRequestNode(Node):
             # The timeout may have happened before the server acknowledged the
             # goal.  Cancel it as soon as the handle becomes available.
             self._cancel_active_request('timed_out_reference_cancel_failed')
+        elif getattr(self, '_request_invalidated', None):
+            self._cancel_active_request('invalidated_reference_cancel_failed')
         elif self._active_state_identity != self._state_identity:
             self._cancel_outdated_request()
 
@@ -644,6 +697,16 @@ class ReferencePathRequestNode(Node):
             self._invalidate(
                 f'outdated_environment_result_rejected generation={generation} '
                 f'reason={gate.reason}'
+            )
+            self._finish_cycle(monotonic(), immediate=True)
+            return
+        invalidated = getattr(self, '_request_invalidated', None)
+        if invalidated:
+            # A cancel intent is irrevocable even when the current follower
+            # identity or Keepout validity returns to the original value.
+            self._invalidate(
+                f'invalidated_result_rejected generation={generation} '
+                f'reason={invalidated}'
             )
             self._finish_cycle(monotonic(), immediate=True)
             return
@@ -729,7 +792,23 @@ class ReferencePathRequestNode(Node):
         return ''
 
     def _invalidate(self, reason: str) -> None:
-        if not self._available and self._unavailable_reason == reason:
+        reason = str(reason)
+        current = str(self._unavailable_reason or '')
+        if not self._available and current == reason:
+            self._invalid_suppressed_total = getattr(
+                self, '_invalid_suppressed_total', 0
+            ) + 1
+            return
+        if (
+            not self._available
+            and self._invalid_reason_priority(reason)
+            < self._invalid_reason_priority(current)
+        ):
+            # Keep the strongest current explanation (notably map/Keepout
+            # mismatch) while every safety condition continues to be checked.
+            self._invalid_suppressed_total = getattr(
+                self, '_invalid_suppressed_total', 0
+            ) + 1
             return
         message = Path()
         message.header.frame_id = self._map_frame
@@ -745,7 +824,46 @@ class ReferencePathRequestNode(Node):
         )
         self._available = False
         self._unavailable_reason = reason
+        self._invalid_published_total = getattr(
+            self, '_invalid_published_total', 0
+        ) + 1
         self.get_logger().warning(f'reference_plan_unavailable reason={reason}')
+
+    @staticmethod
+    def _invalid_reason_priority(reason: str) -> int:
+        """Order diagnostics only; this never skips a safety evaluation."""
+        text = str(reason)
+        if text.startswith('keepout_not_ready reason='):
+            return 100
+        if 'environment' in text or 'map_' in text:
+            return 90
+        if (
+            text.startswith('planning_timeout ')
+            or text.startswith('planning_failed ')
+            or 'result_rejected ' in text
+            or text.startswith('result_transport_error ')
+            or text.startswith('goal_transport_error ')
+        ):
+            return 80
+        if text.startswith('follower_state_unavailable reason='):
+            return 70
+        if text.startswith('follower_state_changed '):
+            return 60
+        return 50
+
+    def _log_invalid_summary(self, now: float) -> None:
+        previous = getattr(self, '_invalid_summary_at', now)
+        if now - previous < 5.0:
+            if not hasattr(self, '_invalid_summary_at'):
+                self._invalid_summary_at = now
+            return
+        self._invalid_summary_at = now
+        self.get_logger().info(
+            'reference_invalid_summary '
+            f'published_total={getattr(self, "_invalid_published_total", 0)} '
+            f'suppressed_total={getattr(self, "_invalid_suppressed_total", 0)} '
+            f'current_reason={str(self._unavailable_reason or "")!r}'
+        )
 
     def _publish_state(
         self,
@@ -792,6 +910,7 @@ class ReferencePathRequestNode(Node):
     def _finish_cycle(self, now: float, *, immediate: bool = False) -> None:
         self._goal_handle = None
         self._cancel_requested_generation = None
+        self._request_invalidated = None
         self._request_timed_out = False
         self._active_state_identity = None
         self._active_state_snapshot = None

@@ -45,6 +45,7 @@ class RosImageReadMetrics:
     effective_capture_fps: float | None = None
     capture_rate_reason: str = "ros_external_v4l2_timestamp"
     error_reason: str = ""
+    callback_to_consumer_sec: float | None = None
 
 
 class RosLatestImageSource:
@@ -75,6 +76,7 @@ class RosLatestImageSource:
         self._received_at = None
         self._generation = 0
         self._consumed = 0
+        self._consumed_count = 0
         self._closed = False
         self._received_total = 0
         self._accepted_total = 0
@@ -186,6 +188,8 @@ class RosLatestImageSource:
                     time.monotonic() - self._received_at > self._max_age_sec):
                 return None
             self._consumed = self._generation
+            self._consumed_count += 1
+            callback_to_consumer = max(0.0, time.monotonic() - self._received_at)
             (image_buffer, stamp, kind, transport_age, source_interval,
              callback_duration, callback_copy_duration) = self._latest
             # Transfer the exact buffer/timestamp tuple out of the slot.  A
@@ -225,8 +229,18 @@ class RosLatestImageSource:
                 capture_total=accepted_total,
                 handoff_discarded_total=overwritten_total,
                 total_discarded_buffers=overwritten_total,
+                callback_to_consumer_sec=callback_to_consumer,
             )
         return output
+
+    def counter_snapshot(self):
+        """Wall-clock snapshot of live counters, not a source sequence estimate."""
+        if not self._metrics_enabled:
+            return None
+        with self._lock:
+            return (time.monotonic(), self._received_total,
+                    self._accepted_total, self._consumed_count,
+                    self._overwritten_total)
 
     def close(self):
         with self._lock:

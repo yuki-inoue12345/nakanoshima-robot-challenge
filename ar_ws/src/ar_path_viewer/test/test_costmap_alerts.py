@@ -189,6 +189,7 @@ def test_alert_history_is_distinct_expires_and_clears_on_goal_change():
         alert, evaluation_status="active", goal_identity=identity
     ) is None
 
+    gate.mark_drawn(alert)
     now[0] = 10.2
     history = gate.update(
         None, evaluation_status="unavailable", goal_identity=identity
@@ -214,6 +215,7 @@ def test_alert_history_expires_without_extending_live_danger():
     alert = CostmapAlert("HIGH COST NEAR PATH", "high_path", "path_distance_m=0.2")
     identity = ("a" * 64, 2, 14, "to_pose", 7)
     gate.update(alert, evaluation_status="active", goal_identity=identity)
+    gate.mark_drawn(alert)
     now[0] = 2.51
     assert gate.update(
         None, evaluation_status="unavailable", goal_identity=identity
@@ -436,3 +438,42 @@ def test_side_wall_lethal_is_not_front_collision_but_front_lethal_is():
         lethal_cost_min=100, settings=settings,
     )
     assert overlap is not None
+
+
+@pytest.mark.parametrize('kind,limit', [('high_path', 2.0), ('nearby', 2.5)])
+def test_minimum_hold_starts_at_first_output_not_last_detection(kind, limit):
+    now = [10.0]
+    gate = CostmapAlertHistoryGate(clock=lambda: now[0])
+    identity = ('route', 1)
+    first = CostmapAlert('alert', kind, 'initial')
+    refreshed = CostmapAlert('alert', kind, 'refreshed')
+    gate.update(first, evaluation_status='active', goal_identity=identity)
+    now[0] = 11.0
+    assert gate.update(None, evaluation_status='unconfirmed', goal_identity=identity) is None
+    gate.update(first, evaluation_status='active', goal_identity=identity)
+    gate.mark_drawn(first)
+    now[0] = 11.0 + limit - 0.2
+    gate.update(refreshed, evaluation_status='active', goal_identity=identity)
+    gate.mark_drawn(refreshed)
+    history = gate.update(None, evaluation_status='cleared', goal_identity=identity)
+    assert history.current_status == 'CLEARED'
+    assert history.age_sec == pytest.approx(limit - 0.2)
+    now[0] = 11.0 + limit + 0.01
+    assert gate.update(None, evaluation_status='cleared', goal_identity=identity) is None
+
+
+def test_new_warning_kind_gets_its_own_hold_and_new_goal_clears():
+    now = [1.0]
+    gate = CostmapAlertHistoryGate(clock=lambda: now[0])
+    identity = ('route', 1)
+    caution = CostmapAlert('caution', 'high_path', '')
+    danger = CostmapAlert('danger', 'nearby', '')
+    gate.update(caution, evaluation_status='active', goal_identity=identity)
+    gate.mark_drawn(caution)
+    now[0] = 3.1
+    gate.update(danger, evaluation_status='active', goal_identity=identity)
+    gate.mark_drawn(danger)
+    now[0] = 4.0
+    history = gate.update(None, evaluation_status='unconfirmed', goal_identity=identity)
+    assert history.alert == danger and history.current_status == 'UNCONFIRMED'
+    assert gate.update(None, evaluation_status='unconfirmed', goal_identity=('route', 2)) is None
