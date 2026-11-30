@@ -236,8 +236,12 @@ AMCL/TF、画角外をこの順で切り分けます。緑線の`REPLANNING`ま�
 
 `follower_parameter_response_incomplete expected=3 actual=...`は必須3項目の応答数を、
 `follower_parameter_service_unavailable`はFollower起動待ちまたは通信断を表します。
-通信断時は最後に検証済みの状態を表示許可falseの`HOLDING_STOP`として再送し、古い
-案内を復活させません。新しい起動スクリプトの`*.launch.log`にはBridge、Supervisor、
+通信断時は最後に検証済みの状態を表示許可falseの`STARTING`（検証済み走行待ち）として再送し、古い
+案内を復活させません。確認済みの非active Goalによる`HOLDING_STOP`と区別するため、
+通信断だけで大型異常表示の20秒判定や旧route-scoped距離積算を成立させません。未受信のAction statusや
+別モードのactive Goalも停止の根拠にしません。非activeとするには最後に照合した
+同一UUIDの終端status（SUCCEEDED/CANCELED/ABORTED）が必要です。空のstatus配列や
+CANCELINGだけでは停止を確定しません。新しい起動スクリプトの`*.launch.log`にはBridge、Supervisor、
 Viewerを含むlaunch全体の遷移が残ります。
 
 Keepout有効地図では、マスク内容・geometry・FilterInfoに加え、共有する

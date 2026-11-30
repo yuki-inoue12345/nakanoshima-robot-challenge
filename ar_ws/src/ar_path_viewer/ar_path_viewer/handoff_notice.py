@@ -6,7 +6,7 @@ import time
 
 _MAP_START = re.compile(r'Stopped at map boundary; switching to (.+)')
 _MAP_READY = re.compile(r'Map (.+) ready; restarting at waypoint 1')
-_ELEVATOR_START = re.compile(r'\[WP:\d+\] waiting for elevator cycle')
+_ELEVATOR_START = re.compile(r'\[WP:(\d+)\] waiting for elevator cycle')
 _ELEVATOR_FAULT_PREFIXES = (
     'Elevator cycle failed: NG_', 'Elevator refused: ',
     'Elevator request failed: ', 'Elevator response failed: ',
@@ -36,8 +36,12 @@ class HandoffNoticeGate:
         self._notice = None
         self._received = 0.0
         self._drawn = None
+        self._bound_handoff = None
+        self._failure = None
+        self._failure_drawn = None
 
-    def observe(self, name, message, level, stamp, ros_now, expected_name):
+    def observe(self, name, message, level, stamp, ros_now, expected_name,
+                mission_identity=None, mission_stamp=None):
         """Process only recognized INFO/ERROR events from the named Follower."""
         if (not expected_name or str(name).lstrip('/') != expected_name.lstrip('/')
                 or not math.isfinite(stamp) or not math.isfinite(ros_now)
@@ -46,8 +50,8 @@ class HandoffNoticeGate:
         text = str(message).strip()
         start = _MAP_START.fullmatch(text) if level == 20 else None
         ready = _MAP_READY.fullmatch(text) if level == 20 else None
-        reset = level == 20 and (
-            bool(_ELEVATOR_START.fullmatch(text)) or text.startswith('Loaded '))
+        elevator_start = _ELEVATOR_START.fullmatch(text) if level == 20 else None
+        reset = level == 20 and (bool(elevator_start) or text.startswith('Loaded '))
         key = None
         if ready:
             key = 'MAP SWITCH COMPLETE'
@@ -63,6 +67,11 @@ class HandoffNoticeGate:
             key = 'ELEVATOR FAULT'
         if not (start or reset or key):
             return
+        context = tuple(mission_identity) if mission_identity is not None else None
+        verified = (context is not None and len(context) == 5
+                    and isinstance(mission_stamp, (float, int))
+                    and math.isfinite(mission_stamp)
+                    and stamp + .25 >= mission_stamp)
         with self._lock:
             if stamp <= self._last_stamp:
                 return
@@ -70,13 +79,47 @@ class HandoffNoticeGate:
             if start or reset:
                 self._target = start.group(1) if start else None
                 self._notice = None
+                self._bound_handoff = self._failure = self._failure_drawn = None
+                if verified and (start or (elevator_start and
+                        int(elevator_start.group(1)) == context[4])):
+                    self._bound_handoff = (
+                        'MAP SWITCH FAILED' if start else 'ELEVATOR FAULT',
+                        context, stamp,
+                    )
                 return
             if ready and self._target is not None and ready.group(1) != self._target:
                 return
             self._target = None
+            self._failure = self._failure_drawn = None
+            bound = self._bound_handoff
+            if (verified and bound is not None and key == bound[0]
+                    and context == bound[1] and stamp > bound[2]):
+                # Source commits finished=True before these exact fault logs.
+                # The ordinary banner and this evidence have separate lifetimes.
+                self._failure = (stamp, key, context)
+            self._bound_handoff = None
             self._notice = (stamp, key)
             self._received = self._clock()
             self._drawn = None
+
+    def failure_snapshot(self, mission_identity):
+        """Only a bound fault whose ordinary banner actually completed its hold."""
+        with self._lock:
+            context = tuple(mission_identity) if mission_identity is not None else None
+            if self._failure is not None and self._failure[2] != context:
+                self._failure = self._failure_drawn = None
+            if (self._failure is not None and self._failure_drawn is None
+                    and self._clock() - self._received >= 8.0):
+                self._failure = None
+            if (self._failure is not None and self._failure_drawn is not None
+                    and self._notice is None
+                    and self._clock() - self._failure_drawn >= 2.0):
+                return self._failure
+            return None
+
+    def discard_failure(self):
+        with self._lock:
+            self._bound_handoff = self._failure = self._failure_drawn = None
 
     def snapshot(self):
         """Return a current notice token, or None, without extending it."""
@@ -95,3 +138,5 @@ class HandoffNoticeGate:
             if (token is not None and token == self._notice and token[1] == key
                     and self._drawn is None and self._clock() - self._received < 8.0):
                 self._drawn = self._clock()
+                if self._failure is not None and token == self._failure[:2]:
+                    self._failure_drawn = self._drawn

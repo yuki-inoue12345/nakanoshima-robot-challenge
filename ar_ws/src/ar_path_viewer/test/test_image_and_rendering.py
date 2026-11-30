@@ -346,6 +346,43 @@ def test_route_complete_has_recordable_japanese_distance_panel(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(('elapsed_sec', 'expected'), [
+    (2912.8, '48:32'), (3905.0, '1:05:05'), (None, '--:--'),
+])
+def test_route_complete_displays_frozen_elapsed_with_distance(monkeypatch, elapsed_sec, expected):
+    import ar_path_viewer.rendering as rendering
+    from ar_path_viewer.operator_ui import MissionDisplay
+
+    calls = []
+    original = rendering.draw_localized_label
+
+    def recording_label(frame, rect, japanese, fallback, color, height):
+        calls.append((rect, japanese, fallback))
+        return original(frame, rect, japanese, fallback, color, height)
+
+    monkeypatch.setattr(rendering, 'draw_localized_label', recording_label)
+    image = np.zeros((480, 640, 3), np.uint8)
+    mission = MissionDisplay(passed=24, total=24, odom_distance_m=824.5,
+                             elapsed_sec=elapsed_sec, finished=True)
+    kwargs = dict(navigation_status='ROUTE COMPLETE', mission_display=mission,
+                  travel_distance_status='ODOM TRAVELED: ~824.5 m',
+                  travel_distance_status_ja='走行距離：約 824.5 m')
+    large = rendering.render_frame(image, [], 'NAVIGATION HOLD', **kwargs)
+    assert [item[1] for item in calls] == [
+        '走行終了', '走行距離：約 824.5 m', f'走行時間：{expected}',
+    ]
+    assert calls[-1][2] == f'TIME {expected}'
+    assert calls[0][0][3] <= calls[1][0][1]
+    assert calls[1][0][3] <= calls[2][0][1]
+    x1, y1, x2, y2 = calls[-1][0]
+    assert np.count_nonzero(large[y1:y2, x1:x2, 1] > 150) > 10
+    calls.clear()
+    compact = rendering.render_frame(image, [], 'NAVIGATION HOLD',
+                                     route_completion_panel=False, **kwargs)
+    assert not any(item[1].startswith('走行時間：') for item in calls)
+    assert np.array_equal(compact[170:310, 90:550], image[170:310, 90:550])
+
+
 def test_normal_overlay_hides_technical_detail_but_debug_mode_keeps_it():
     image = np.zeros((480, 640, 3), np.uint8)
     detail = "gen=42 frame=map pts=110 len=2.80m seg=75 px=154"

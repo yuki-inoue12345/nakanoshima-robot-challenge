@@ -28,6 +28,8 @@ class MissionDisplay:
     odom_lower_bound: bool = False
     elapsed_sec: float | None = None
     finished: bool = False
+    failed: bool = False
+    failure_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -46,7 +48,7 @@ class StatusDefinition:
     priority: int
 
 
-# Exactly the requested 23 statuses.  Their presence here does not authorize
+# Requested running statuses (normal localization intentionally silent).  Their presence here does not authorize
 # display: the caller still has to provide a confirmed status key.
 STATUSES = {
     "LOCALIZATION LOST": StatusDefinition("自己位置ロスト！", "LOCALIZATION LOST", "red", 99),
@@ -54,23 +56,24 @@ STATUSES = {
     "ELEVATOR FAULT": StatusDefinition("エレベーター異常！", "ELEVATOR FAULT", "red", 97),
     "MAP SWITCH FAILED": StatusDefinition("マップ切替失敗！", "MAP SWITCH FAILED", "red", 96),
     "PLANNER FAILED": StatusDefinition("経路生成失敗", "PLANNER FAILED", "red", 95),
+    "CONTROLLER FAILED": StatusDefinition("経路追従失敗", "CONTROLLER FAILED", "red", 94),
+    "NAVIGATION FAILED": StatusDefinition("自律走行失敗", "NAVIGATION FAILED", "red", 93),
     "NO PATH": StatusDefinition("経路未取得", "NO PATH", "amber", 80),
     "PATH STALE": StatusDefinition("経路更新停止", "PATH STALE", "amber", 79),
     "TF UNAVAILABLE": StatusDefinition("座標情報取得不可", "TF UNAVAILABLE", "amber", 78),
     "INITIAL POSE WAIT": StatusDefinition("自己位置設定待ち", "INITIAL POSE WAIT", "amber", 77),
     "LOCALIZING": StatusDefinition("自己位置確認中", "LOCALIZING", "amber", 76),
+    "WP SKIPPED": StatusDefinition("Waypointスキップ", "WAYPOINT SKIPPED", "amber", 75),
     "PERSON SEARCH": StatusDefinition("人物探索中", "PERSON SEARCH", "blue", 70),
     "CROSSWALK WAIT": StatusDefinition("横断歩道待機中", "CROSSWALK WAIT", "blue", 69),
     "ELEVATOR WAIT": StatusDefinition("エレベーター待ち", "ELEVATOR WAIT", "blue", 68),
     "ELEVATOR ACTIVE": StatusDefinition("エレベーター移動中", "ELEVATOR ACTIVE", "blue", 67),
     "MAP SWITCHING": StatusDefinition("マップ切り替え中", "MAP SWITCHING", "blue", 66),
     "REPLANNING": StatusDefinition("経路更新中", "REPLANNING", "blue", 65),
-    "LOCALIZATION OK": StatusDefinition("自己位置推定 OK", "LOCALIZATION OK", "green", 50),
+    "RECOVERY ACTIVE": StatusDefinition("走行復旧処理中", "RECOVERY ACTIVE", "blue", 64),
     "LOCALIZATION RECOVERED": StatusDefinition("自己位置復旧", "LOCALIZATION RECOVERED", "green", 51),
-    "WP REACHED": StatusDefinition("Waypoint到着", "WAYPOINT REACHED", "green", 49),
     "MAP SWITCH COMPLETE": StatusDefinition("マップ切替完了", "MAP SWITCH COMPLETE", "green", 48),
     "ELEVATOR COMPLETE": StatusDefinition("階移動完了", "ELEVATOR COMPLETE", "green", 47),
-    "ROUTE COMPLETE": StatusDefinition("走行終了", "ROUTE COMPLETE", "green", 46),
     "STOPPED": StatusDefinition("停止中（理由不明）", "STOPPED", "gray", 10),
 }
 
@@ -83,6 +86,10 @@ STATUS_DETAILS = {
     "LOCALIZATION UNSTABLE": "位置推定の信頼性が低下",
     "TF UNAVAILABLE": "位置・向きを確認できません",
     "PLANNER FAILED": "経路生成の失敗を確認",
+    "CONTROLLER FAILED": "経路追従処理の失敗を確認",
+    "NAVIGATION FAILED": "自律走行の失敗を確認",
+    "WP SKIPPED": "未到達の地点を飛ばして続行",
+    "RECOVERY ACTIVE": "Nav2の待機・後退動作を確認",
     "MAP SWITCHING": "新しい地図への切替待ち",
     "ELEVATOR WAIT": "到着・開扉を待っています",
     "ELEVATOR ACTIVE": "階移動処理を実行中",
@@ -93,12 +100,9 @@ STATUS_DETAILS = {
     "PATH STALE": "新しい経路が届いていません",
     "NO PATH": "有効な経路を確認できません",
     "REPLANNING": "新しい走行経路を待機",
-    "WP REACHED": "目標地点に到達しました",
     "LOCALIZATION RECOVERED": "位置推定が安定しました",
-    "LOCALIZATION OK": "位置推定が安定しました",
     "MAP SWITCH COMPLETE": "移動先の地図を確認",
     "ELEVATOR COMPLETE": "移動先での走行準備",
-    "ROUTE COMPLETE": "経路の完了を確認",
     "STOPPED": "停止理由を確認できません",
 }
 
@@ -141,6 +145,10 @@ def _overlap(a, b) -> bool:
 
 def select_status(confirmed: Iterable[str]) -> str | None:
     candidates = [key for key in confirmed if key in STATUSES]
+    # A confirmed skip or running recovery explains why a Path may be absent.
+    # Do not hide TF/localization, map/elevator faults, or real danger panels.
+    if 'WP SKIPPED' in candidates or 'RECOVERY ACTIVE' in candidates:
+        candidates = [key for key in candidates if key not in ('NO PATH', 'PATH STALE')]
     return max(candidates, key=lambda key: (STATUSES[key].priority, key), default=None)
 
 
@@ -265,6 +273,11 @@ class LocalizationStatusGate:
         self._drawn_since = None
         self._duration = 0.0
 
+    def reset_for_map(self):
+        """A normal map boundary is not a localization fault/recovery pair."""
+        self._ever_stable = self._was_stable = False
+        self._notice = self._pending_since = self._drawn_since = None
+
     def update(self, stable: bool, now=None) -> str | None:
         now = self.clock() if now is None else float(now)
         stable = bool(stable)
@@ -273,13 +286,8 @@ class LocalizationStatusGate:
             self._pending_since = None
             self._drawn_since = None
         elif not self._was_stable:
-            self._notice = (
-                "LOCALIZATION RECOVERED" if self._ever_stable
-                else "LOCALIZATION OK"
-            )
-            self._duration = (
-                self.recovered_sec if self._ever_stable else self.initial_sec
-            )
+            self._notice = "LOCALIZATION RECOVERED" if self._ever_stable else None
+            self._duration = self.recovered_sec
             self._pending_since = now
             self._drawn_since = None
             self._ever_stable = True
@@ -399,18 +407,21 @@ class OperatorUiRenderer:
             progress = f"{mission.passed} / {mission.total} WP" if valid else "-- / -- WP"
             percent = int(100 * mission.passed / mission.total) if valid else None
             next_text = f"NEXT WP #{mission.next_number}" if type(mission.next_number) is int else "NEXT WP --"
-            if mission.finished:
+            if mission.failed:
+                next_text = "NAVIGATION FAILED" + (f" WP #{mission.next_number}" if type(mission.next_number) is int else "")
+            elif mission.finished:
                 next_text = "ROUTE COMPLETE"
-            key = (progress, percent, next_text, _distance(mission.next_distance_m), _distance(mission.odom_distance_m, mission.odom_lower_bound), _elapsed(mission.elapsed_sec))
+            accent = COLORS["red" if mission.failed else "green"][0]
+            key = (progress, percent, next_text, mission.failed, _distance(mission.next_distance_m), _distance(mission.odom_distance_m, mission.odom_lower_bound), _elapsed(mission.elapsed_sec))
             if key != self._mission_key:
-                card = self._card(MISSION_RECT, COLORS["green"][0])
+                card = self._card(MISSION_RECT, accent)
                 self._put(card, "MISSION", 10, 15, (180, 180, 180), 0.37)
                 self._put(card, progress, 91, 16, max_width=150, scale=0.47)
-                self._put(card, "--%" if percent is None else f"{percent}%", 267, 16, COLORS["green"][0], 0.43, 50)
+                self._put(card, "--%" if percent is None else f"{percent}%", 267, 16, accent, 0.43, 50)
                 cv2.rectangle(card, (10, 22), (319, 26), (65, 65, 65), -1)
                 if percent:
-                    cv2.rectangle(card, (10, 22), (10 + int(309 * percent / 100), 26), COLORS["green"][0], -1)
-                next_line = (next_text if mission.finished else
+                    cv2.rectangle(card, (10, 22), (10 + int(309 * percent / 100), 26), accent, -1)
+                next_line = (next_text if mission.finished or mission.failed else
                              next_text + "  |  PLAN LEFT " + _distance(mission.next_distance_m))
                 self._put(card, next_line, 10, 47, scale=0.49)
                 self._put(card, "ODOM " + _distance(mission.odom_distance_m, mission.odom_lower_bound), 10, 68, scale=0.38, max_width=190)

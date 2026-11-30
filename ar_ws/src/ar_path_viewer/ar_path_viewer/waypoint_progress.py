@@ -321,6 +321,19 @@ class WaypointProgressGate:
             hold = self._navigation_hold_status_locked(now_ros_sec)
             return self._last_verified_view, hold
 
+    def failure_evidence(self, now_ros_sec):
+        """For large warnings require explicit activity=HOLDING_STOP.
+
+        The ordinary UI has a legacy STOPPED fallback for unknown activity.
+        That fallback must not authorize a large failure warning.
+        """
+        with self._lock:
+            hold = self._navigation_hold_status_locked(now_ros_sec)
+            if hold == 'STOPPED' and (
+                    self._activity is None or self._activity.activity != 8):
+                hold = 'UNVERIFIED'
+            return self._last_verified_view, hold
+
     @property
     def current_view(self) -> WaypointGoalView | None:
         with self._lock:

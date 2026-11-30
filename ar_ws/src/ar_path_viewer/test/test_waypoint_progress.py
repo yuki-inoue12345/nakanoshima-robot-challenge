@@ -198,3 +198,33 @@ def test_person_search_fault_still_revokes_path_authorization():
                            100.2, path_generation=9)
     assert gate.navigation_hold_status(100.3) == 'PERSON SEARCH FAULT'
     assert not gate.authorizes_plan(100.3, 10)
+
+
+def test_large_failure_requires_explicit_stop_not_unknown_activity_fallback():
+    gate = WaypointProgressGate()
+    assert not gate.update(follower_state(activity=1, allowed=False), 100.0, 1)
+    view, hold = gate.failure_evidence(100.1)
+    assert view is not None and hold == 'UNVERIFIED'
+    assert not gate.update(follower_state(activity=8, allowed=False), 100.0, 1)
+    view, hold = gate.failure_evidence(100.1)
+    assert view is not None and hold == 'STOPPED'
+    assert gate.failure_evidence(103.0) == (None, None)
+
+
+def test_transport_unknown_wait_never_authorizes_failure_stop():
+    from ar_path_viewer.odometry_distance import OdomTravelDistanceMeter
+
+    gate = WaypointProgressGate()
+    meter = OdomTravelDistanceMeter()
+    assert gate.update(follower_state(), 100.0, 1)
+    gate.update(follower_state(activity=0, allowed=False, stamp=100.2), 100.2, 1)
+    view, hold = gate.failure_evidence(100.2)
+    assert view is not None and hold == 'WAITING FOR NAV'
+    assert not gate.authorizes_plan(100.2, 2)
+    meter.set_follower('a' * 64, 20, 0)
+    meter.observe(0., 0., 100.2)
+    meter.observe(.05, 0., 100.3)
+    meter.observe(.1, 0., 100.4)
+    assert meter.total_m() is None
+    gate.update(follower_state(activity=8, allowed=False, stamp=100.4), 100.4, 1)
+    assert gate.failure_evidence(100.4)[1] == 'STOPPED'

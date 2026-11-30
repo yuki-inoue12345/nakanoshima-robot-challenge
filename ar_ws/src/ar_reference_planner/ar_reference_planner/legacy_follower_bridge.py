@@ -100,6 +100,7 @@ class LegacyFollowerBridge(Node):
         self._publisher = None
         self._active_goals = {'to_pose': (), 'through_poses': ()}
         self._status_received_at = {'to_pose': None, 'through_poses': None}
+        self._last_goal_statuses = {'to_pose': {}, 'through_poses': {}}
         self._goal_uuid = None
         self._goal_generation = 0
         self._plan_sequence = 0
@@ -311,7 +312,7 @@ class LegacyFollowerBridge(Node):
             values = list(future.result().values)
         except Exception as error:  # noqa: BLE001 - ROS service transport
             # Keep the last verified route identity so the timer can continue
-            # publishing an explicit, disallowed HOLD snapshot.  Clearing it
+            # publishing a disallowed waiting-for-navigation snapshot. Clearing it
             # here would let the last NAVIGATING heartbeat age out and could
             # briefly expose path-derived UI again after a subscriber restart.
             self._parameter_transport_failed(
@@ -383,6 +384,15 @@ class LegacyFollowerBridge(Node):
             )
         )
         self._active_goals[mode] = active
+        # Action status is event-driven, not a periodic heartbeat. Retain
+        # the exact terminal UUID observation, never infer it from an empty
+        # cache or a disappearance from the status list.
+        if not hasattr(self, '_last_goal_statuses'):
+            self._last_goal_statuses = {'to_pose': {}, 'through_poses': {}}
+        self._last_goal_statuses[mode] = {
+            _goal_uuid(item.goal_info): int(item.status)
+            for item in message.status_list
+        }
         self._status_received_at[mode] = monotonic()
         if mode != self._navigation_mode:
             return
@@ -474,10 +484,8 @@ class LegacyFollowerBridge(Node):
         received = self._status_received_at[mode]
         timeout = float(self.get_parameter('action_status_timeout_sec').value)
         active = self._active_goals[mode]
-        if len(active) == 0:
-            return None, 'legacy_nav2_goal_inactive'
-        if len(active) != 1:
-            return None, 'legacy_nav2_goal_ambiguous'
+        # An empty local cache is not an observed inactive Nav2 action.
+        # Check the other action mode even when the selected mode is empty.
         other_mode = (
             'through_poses' if mode == 'to_pose' else 'to_pose'
         )
@@ -485,6 +493,19 @@ class LegacyFollowerBridge(Node):
             return None, 'legacy_nav2_action_mode_ambiguous'
         if received is None:
             return None, 'legacy_action_status_stale'
+        if len(active) == 0:
+            statuses = getattr(self, '_last_goal_statuses', {})
+            terminal = {GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED,
+                        GoalStatus.STATUS_ABORTED}
+            if (statuses.get(mode, {}).get(getattr(self, '_goal_uuid', None))
+                    not in terminal or any(
+                        status not in terminal
+                        for action_mode in (mode, other_mode)
+                        for status in statuses.get(action_mode, {}).values())):
+                return None, 'legacy_inactive_goal_unverified'
+            return None, 'legacy_nav2_goal_inactive'
+        if len(active) != 1:
+            return None, 'legacy_nav2_goal_ambiguous'
         feedback_received = self._feedback_liveness(mode, active[0])
         latest_liveness = max(
             received,
@@ -596,9 +617,12 @@ class LegacyFollowerBridge(Node):
             return
         if not self._follower_parameters_available:
             if self._last_progress is not None:
+                # STARTING means waiting for verified navigation. Both paths
+                # and route-scoped distance remain disallowed; TRANSITIONING
+                # can otherwise enable the legacy route distance meter.
                 self._publish_state(
                     self._last_progress,
-                    WaypointFollowerState.ACTIVITY_HOLDING_STOP,
+                    WaypointFollowerState.ACTIVITY_STARTING,
                     False,
                 )
             return
@@ -629,16 +653,15 @@ class LegacyFollowerBridge(Node):
         # An inactive/cancelled goal is a confirmed stop.  Other failures are
         # transitions or uncertainty; both suppress all path-derived UI.
         if self._last_progress is not None:
-            inactive = reason == 'legacy_nav2_goal_inactive'
-            self._publish_state(
-                self._last_progress,
-                (
-                    WaypointFollowerState.ACTIVITY_HOLDING_STOP
-                    if inactive
-                    else WaypointFollowerState.ACTIVITY_TRANSITIONING
-                ),
-                False,
-            )
+            if reason == 'legacy_nav2_goal_inactive':
+                activity = WaypointFollowerState.ACTIVITY_HOLDING_STOP
+            elif not self._active_goals.get(self._navigation_mode):
+                # An empty or unverified goal observation is not a real stop
+                # and must not enable the legacy route distance meter either.
+                activity = WaypointFollowerState.ACTIVITY_STARTING
+            else:
+                activity = WaypointFollowerState.ACTIVITY_TRANSITIONING
+            self._publish_state(self._last_progress, activity, False)
         self._log_reason(reason)
 
     def _log_reason(self, reason: str) -> None:

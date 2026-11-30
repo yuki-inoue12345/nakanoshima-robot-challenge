@@ -26,7 +26,7 @@ from robotbase_waypoint_interfaces.msg import (
     WaypointFollowerState,
 )
 from tf2_ros import Buffer, TransformListener
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 from .camera_model import CameraUndistorter
 from .costmap_overlay import (
@@ -102,6 +102,12 @@ from .projection import (
 from .reference_path import ReferencePathGate
 from .route_destination import destination_from_reference_state
 from .handoff_notice import HandoffNoticeGate
+from .navigation_notice import NavigationNoticeGate
+from .mission_failure import NavigationFailureDisplayGate
+from .elevator_observation import (
+    ElevatorObservation, TOPIC as ELEVATOR_STATE_TOPIC, elevator_source_gid,
+    message_timing,
+)
 from .crosswalk_wait import CrosswalkWaitGate
 from .rendering import render_frame
 from .session_log import SessionLog, resolve_session_paths
@@ -663,6 +669,11 @@ class ArPathViewerNode(Node):
             LocalizationStatusGate(2.0, 3.0) if autonomous_ui else None
         )
         self._handoff_notice = HandoffNoticeGate() if autonomous_ui else None
+        self._navigation_notice = NavigationNoticeGate() if autonomous_ui else None
+        self._navigation_failure_display = (
+            NavigationFailureDisplayGate(20.0) if autonomous_ui else None
+        )
+        self._elevator_observation = ElevatorObservation() if autonomous_ui else None
         self._crosswalk_wait = CrosswalkWaitGate() if autonomous_ui else None
         self._handoff_follower_name = self._str('final_waypoint_follower_node_name')
         self._mission_started_monotonic = None
@@ -674,6 +685,7 @@ class ArPathViewerNode(Node):
         self._stop_candidate_distance = None
         self._map_transition_pending = False
         self._map_transition_previous_identity = None
+        self._map_failure_context = None
         self._map_selection_epoch = None
         self._map_selection_stamp = None
         self._map_selection_ready = None
@@ -1026,6 +1038,18 @@ class ArPathViewerNode(Node):
             )
             self._follower_log_subscription = self.create_subscription(
                 Log, '/rosout', self._on_follower_log, 100,
+            )
+        self._elevator_state_subscription = None
+        if autonomous_ui:
+            self._elevator_callback_group = MutuallyExclusiveCallbackGroup()
+            elevator_qos = QoSProfile(
+                depth=1, history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.VOLATILE,
+            )
+            self._elevator_state_subscription = self.create_subscription(
+                String, ELEVATOR_STATE_TOPIC, self._on_elevator_observation,
+                elevator_qos, callback_group=self._elevator_callback_group,
             )
         self._reference_follower_subscription = None
         self._route_destination = None
@@ -1475,6 +1499,12 @@ class ArPathViewerNode(Node):
                 self._diagnostics.path_accepted(
                     frame, len(points), snapshot.generation, updated
                 )
+                navigation = getattr(self, '_navigation_notice', None)
+                if navigation is not None:
+                    navigation.plan_accepted(
+                        valid_stamp, self._ros_now_sec(),
+                        ArPathViewerNode._navigation_mission_context(self),
+                    )
         except ValueError as exc:
             # Do not keep showing a formerly valid route after an invalid update.
             self._path_store.clear()
@@ -1498,7 +1528,7 @@ class ArPathViewerNode(Node):
         self._last_localization_warning_checked_monotonic = 0.0
         status_gate = getattr(self, '_localization_status_gate', None)
         if status_gate is not None:
-            status_gate.update(False)
+            status_gate.reset_for_map()
 
     def _on_amcl_pose(self, message: PoseWithCovarianceStamped) -> None:
         ArPathViewerNode._refresh_map_localization_epoch(self)
@@ -1759,18 +1789,265 @@ class ArPathViewerNode(Node):
         if active != previous:
             self._log_info(f"person_search_ui active={str(active).lower()}")
 
+    def _on_elevator_observation(self, message: String, message_info) -> None:
+        """Observe only the known onboard elevator state; no control or service."""
+        gate = getattr(self, '_elevator_observation', None)
+        if gate is None:
+            return
+        try:
+            endpoints = self.get_publishers_info_by_topic(ELEVATOR_STATE_TOPIC)
+            gid = elevator_source_gid(endpoints)
+            timing = message_timing(message_info)
+            if gid is None or timing is None:
+                gate.invalidate_source()
+                return
+            gate.observe(
+                message.data, self._ros_now_sec(), gid, timing[0], timing[1],
+                time.time_ns(),
+            )
+        except (AttributeError, RuntimeError, ValueError, TypeError):
+            gate.invalidate_source()
+
+    def _elevator_status_for_frame(self):
+        """A direct subsystem notice, not a causal STOPPED reason."""
+        gate = getattr(self, '_elevator_observation', None)
+        if (gate is None or getattr(self, '_operation_mode', 'autonomous') != 'autonomous'
+                or getattr(self, '_route_completion', None) is not None
+                or getattr(self, '_map_transition_pending', False)):
+            return ()
+        key = gate.snapshot(self._ros_now_sec())
+        return (key,) if key is not None else ()
+
+    def _navigation_status_for_frame(self):
+        gate = getattr(self, '_navigation_notice', None)
+        if (gate is None or getattr(self, '_operation_mode', 'autonomous') != 'autonomous'
+                or getattr(self, '_route_completion', None) is not None
+                or getattr(self, '_map_transition_pending', False)):
+            return None, ()
+        observation = ArPathViewerNode._navigation_mission_observation(self)
+        context = None if observation is None else observation[0]
+        token, recovery = gate.snapshot(context)
+        statuses = (token[1],) if token else ()
+        if recovery:
+            statuses += ('RECOVERY ACTIVE',)
+        return token, statuses
+
+    def _navigation_mission_observation(self, *, strict_stop=False):
+        """Return one fresh Follower goal plus its explicit hold state.
+
+        ``current_view`` deliberately disappears when the Follower enters a
+        hold.  The last verified view and fresh activity are therefore read
+        atomically so an abort immediately followed by HOLDING_STOP remains
+        attributable to the same route/generation/Waypoint.
+        """
+        if (getattr(self, '_operation_mode', 'autonomous') != 'autonomous'
+                or getattr(self, '_route_completion', None) is not None
+                or getattr(self, '_mission_started_monotonic', None) is None):
+            return None
+        gate = getattr(self, '_waypoint_progress_gate', None)
+        if gate is None:
+            return None
+        now = self._ros_now_sec()
+        if strict_stop and hasattr(gate, 'failure_evidence'):
+            view, hold = gate.failure_evidence(now)
+        elif hasattr(gate, 'wait_evidence'):
+            view, hold = gate.wait_evidence(now)
+        else:
+            view, hold = getattr(gate, 'current_view', None), None
+        if view is None or not 0.0 <= now - view.stamp_sec <= gate.timeout_sec:
+            return None
+        if getattr(self, '_autonomous_session_identity', None) != (
+                view.route_sha256, view.waypoint_count):
+            return None
+        context = (
+            view.route_sha256, view.waypoint_count, view.goal_generation,
+            view.next_index, view.next_number,
+        )
+        return context, hold, view
+
+    def _handoff_failure_context(self, observation):
+        """Preserve only the verified goal at an intentional map boundary.
+
+        The existing map barrier removes old geometry and Follower views.
+        A later *explicit* committed handoff failure may still refer to this
+        boundary. Missing data alone never authorizes a warning.
+        """
+        if (getattr(self, '_operation_mode', 'autonomous') != 'autonomous'
+                or getattr(self, '_route_completion', None) is not None
+                or getattr(self, '_mission_started_monotonic', None) is None):
+            return None
+        if not getattr(self, '_map_transition_pending', False):
+            return None if observation is None else (observation[0], observation[2].stamp_sec)
+        bound = getattr(self, '_map_failure_context', None)
+        if bound is None or getattr(self, '_autonomous_session_identity', None) != bound[0][:2]:
+            return None
+        if observation is not None and observation[0] != bound[0]:
+            return None
+        # A verified new active goal is positive evidence against old fault.
+        if getattr(self._waypoint_progress_gate, 'current_view', None) is not None:
+            return None
+        return bound
+
+    def _navigation_failure_for_frame(self, physically_stopped, *, excluded=False):
+        """Reversible warning only: never latch a terminal mission result."""
+        display_gate = getattr(self, '_navigation_failure_display', None)
+        notice = getattr(self, '_navigation_notice', None)
+        handoff = getattr(self, '_handoff_notice', None)
+        if display_gate is None or notice is None:
+            return None
+        observation = ArPathViewerNode._navigation_mission_observation(
+            self, strict_stop=True,
+        )
+        boundary = ArPathViewerNode._handoff_failure_context(self, observation)
+        handoff_evidence = (None if handoff is None or boundary is None
+                            else handoff.failure_snapshot(boundary[0]))
+        pending = getattr(self, '_map_transition_pending', False)
+        if observation is None and handoff_evidence is None:
+            display_gate.clear()
+            notice.discard_failure()
+            # Pending map transition deliberately withholds old geometry.
+            # Retain only a bound explicit handoff event, never a generic abort.
+            if handoff is not None and boundary is None:
+                handoff.discard_failure()
+            return None
+        if handoff_evidence is not None:
+            context = handoff_evidence[2]
+            evidence = handoff_evidence
+            # The source commits a terminal handoff hold before its ERROR log.
+            # Use that positive evidence during the known map boundary, not
+            # the absence of a heartbeat as evidence of termination.
+            follower_stopped = pending or (observation is not None and observation[1] == 'STOPPED')
+        else:
+            context, hold, _view = observation
+            evidence = notice.failure_snapshot(context)
+            follower_stopped = hold == 'STOPPED'
+        excluded = bool(excluded or (pending and handoff_evidence is None))
+        lock = getattr(self, '_stop_observation_lock', None)
+        with lock if lock is not None else nullcontext():
+            stop_gate = getattr(self, '_stop_motion_gate', None)
+            now = self._ros_now_sec()
+            stamp = getattr(self, '_stop_last_stamp', None)
+            verified = bool(physically_stopped and stop_gate is not None
+                            and stamp is not None and 0.0 <= now - stamp <= stop_gate.stale_sec
+                            and stop_gate.is_stopped())
+            episode = stop_gate.candidate_since if verified else None
+        return display_gate.update(
+            evidence, context, now=now,
+            physically_stopped=verified and episode is not None,
+            follower_stopped=follower_stopped, excluded=excluded,
+            immediate=handoff_evidence is not None, stop_episode=episode,
+            max_gap_sec=.75, start_window_sec=8.0,
+        )
+
+    def _navigation_mission_context(self):
+        """Return the one fresh, actively navigating Follower goal identity."""
+        if (getattr(self, '_operation_mode', 'autonomous') != 'autonomous'
+                or getattr(self, '_route_completion', None) is not None
+                or getattr(self, '_map_transition_pending', False)
+                or getattr(self, '_mission_started_monotonic', None) is None):
+            return None
+        gate = getattr(self, '_waypoint_progress_gate', None)
+        view = None if gate is None else gate.current_view
+        if view is None:
+            return None
+        now = self._ros_now_sec()
+        if not 0.0 <= now - view.stamp_sec <= gate.timeout_sec:
+            return None
+        if getattr(self, '_autonomous_session_identity', None) != (
+                view.route_sha256, view.waypoint_count):
+            return None
+        return (
+            view.route_sha256, view.waypoint_count, view.goal_generation,
+            view.next_index, view.next_number,
+        )
+
+    def _latch_mission_failure(self, result):
+        """Freeze a distinct failed-session result; never report normal completion."""
+        view = result.view
+        identity = (view.route_sha256, view.waypoint_count)
+        with self._travel_session_lock:
+            current = self._waypoint_progress_gate.current_view
+            start = getattr(self, '_mission_start_index', None)
+            started = getattr(self, '_mission_started_monotonic', None)
+            if (self._route_completion is not None
+                    or getattr(self, '_map_transition_pending', False)
+                    or self._autonomous_session_identity != identity
+                    or start is None or started is None
+                    or not 0 <= start <= view.next_index < view.waypoint_count
+                    or (current is not None and (
+                        current.route_sha256 != view.route_sha256
+                        or current.goal_generation != view.goal_generation
+                        or current.next_index != view.next_index))):
+                return
+            snapshot = self._session_distance_meter.freeze()
+            completed_at = time.monotonic()
+            self._route_completion = {
+                'identity': identity,
+                'goal_generation': view.goal_generation,
+                'waypoint_number': view.next_number,
+                'completed_ros_sec': self._ros_now_sec(),
+                'completed_monotonic': completed_at,
+                'elapsed_sec': max(0.0, completed_at - started),
+                'total': view.waypoint_count - start,
+                'passed': view.next_index - start,
+                'distance': snapshot,
+                'failed': True,
+                'failure_reason': result.reason,
+            }
+            self._final_waypoint_success = None
+            navigation = getattr(self, '_navigation_notice', None)
+            if navigation is not None:
+                navigation.clear(self._ros_now_sec())
+        # Deliberately not route_completion_latched: failed runs are not
+        # authorized for the existing destructive normal-completion compression.
+        self._log_info(
+            'route_failure_latched '
+            f'route={view.route_sha256[:12]} goal_generation={view.goal_generation} '
+            f'waypoint={view.next_number} reason={result.reason} '
+            f'observed_m={snapshot.observed_m:.3f}'
+        )
+
     def _on_follower_log(self, message: Log) -> None:
-        """Observe explicit Follower notices and verified final arrival."""
+        """Observe explicit navigation/Follower notices and final arrival."""
+        navigation = getattr(self, '_navigation_notice', None)
+        if navigation is not None and str(message.name).lstrip('/') in (
+                'planner_server', 'controller_server', 'behavior_server', 'bt_navigator',
+                getattr(self, '_handoff_follower_name', '').lstrip('/')):
+            lock = getattr(self, '_map_transition_lock', None)
+            with lock if lock is not None else nullcontext():
+                if (not getattr(self, '_map_transition_pending', False)
+                        and getattr(self, '_route_completion', None) is None):
+                    context = ArPathViewerNode._navigation_mission_context(self)
+                    observation = ArPathViewerNode._navigation_mission_observation(
+                        self, strict_stop=True,
+                    )
+                    if observation is not None:
+                        context, _hold, view = observation
+                    else:
+                        view = getattr(self._waypoint_progress_gate, 'current_view', None)
+                    navigation.observe(
+                        message.name, message.msg, getattr(message, 'level', 0),
+                        float(message.stamp.sec) + 1e-9 * float(message.stamp.nanosec),
+                        self._ros_now_sec(), getattr(self, '_handoff_follower_name', ''),
+                        context, None if view is None else view.stamp_sec,
+                    )
+                    if observation is None or observation[1] not in (None, 'STOPPED'):
+                        # Keep ordinary event notices, but never retain a
+                        # large-display candidate created during uncertain hold.
+                        navigation.discard_failure()
         notice = getattr(self, '_handoff_notice', None)
         expected_name = getattr(self, '_handoff_follower_name', '')
         if (notice is not None and expected_name
                 and str(message.name).lstrip('/') == expected_name.lstrip('/')):
             stamp = (float(message.stamp.sec)
                      + 1e-9 * float(message.stamp.nanosec))
+            observation = ArPathViewerNode._navigation_mission_observation(self)
+            handoff_context = ArPathViewerNode._handoff_failure_context(self, observation)
             notice.observe(
                 message.name, message.msg, getattr(message, 'level', 0),
-                stamp, self._ros_now_sec(),
-                expected_name,
+                stamp, self._ros_now_sec(), expected_name,
+                None if handoff_context is None else handoff_context[0],
+                None if handoff_context is None else handoff_context[1],
             )
         crosswalk = getattr(self, '_crosswalk_wait', None)
         if crosswalk is not None and expected_name and (
@@ -1859,6 +2136,22 @@ class ArPathViewerNode(Node):
         progress_accepted = self._waypoint_progress_gate.update(
             message, self._ros_now_sec(), path_generation
         )
+        # Retire old persistent abort evidence even if no camera frame was
+        # rendered during this recovery or goal change. Do not mutate the
+        # render-thread display timer from the ROS route callback.
+        notice = getattr(self, '_navigation_notice', None)
+        if notice is not None:
+            observation = ArPathViewerNode._navigation_mission_observation(
+                self, strict_stop=True,
+            )
+            if observation is None or observation[1] not in (None, 'STOPPED'):
+                # An unverified wait or transition (including transport loss)
+                # or other non-stop hold is positive evidence that continuous
+                # verified stop cannot be established. Retire the old abort
+                # even when no camera frame was rendered during this interval.
+                notice.discard_failure()
+            else:
+                notice.failure_snapshot(observation[0])
         if getattr(self, '_map_transition_pending', False):
             # Follower heartbeats can still be delivered from the old route.
             # Stage only a validated candidate; it cannot change mission
@@ -1976,6 +2269,18 @@ class ArPathViewerNode(Node):
                 if not map_transition:
                     self._session_distance_meter.reset()
                 self._autonomous_session_identity = identity
+                if new_run:
+                    navigation = getattr(self, '_navigation_notice', None)
+                    if navigation is not None:
+                        navigation.clear(self._ros_now_sec())
+                    failure_display = getattr(
+                        self, '_navigation_failure_display', None
+                    )
+                    if failure_display is not None:
+                        failure_display.clear()
+                    handoff = getattr(self, '_handoff_notice', None)
+                    if handoff is not None:
+                        handoff.discard_failure()
                 self._route_completion = None
                 self._final_waypoint_success = None
                 self._mission_start_index = int(message.next_waypoint_index)
@@ -2124,6 +2429,10 @@ class ArPathViewerNode(Node):
         self._map_pending_follower = None
         self._map_data_not_before = stamp
         self._map_transition_pending = False
+        self._map_failure_context = None
+        handoff = getattr(self, '_handoff_notice', None)
+        if handoff is not None:
+            handoff.discard_failure()
         self._mission_start_index = current.next_index
         self._mission_last_view = current
         self._mission_ui_cached = None
@@ -2204,6 +2513,12 @@ class ArPathViewerNode(Node):
         if getattr(self, '_operation_mode', 'autonomous') != 'autonomous':
             return
         if not getattr(self, '_map_transition_pending', False):
+            observation = ArPathViewerNode._navigation_mission_observation(self)
+            self._map_failure_context = (None if observation is None else
+                                         (observation[0], observation[2].stamp_sec))
+            failure_display = getattr(self, '_navigation_failure_display', None)
+            if failure_display is not None:
+                failure_display.clear()
             view = (
                 self._waypoint_progress_gate.current_view
                 or self._waypoint_progress_gate.last_verified_view
@@ -2219,6 +2534,9 @@ class ArPathViewerNode(Node):
                 f'reason={reason} odom_and_elapsed_preserved=true'
             )
         self._map_transition_pending = True
+        navigation = getattr(self, '_navigation_notice', None)
+        if navigation is not None:
+            navigation.clear(self._ros_now_sec())
         crosswalk = getattr(self, '_crosswalk_wait', None)
         if crosswalk is not None:
             crosswalk.clear(self._ros_now_sec())
@@ -2671,6 +2989,8 @@ class ArPathViewerNode(Node):
         handoff_notice = getattr(self, '_handoff_notice', None)
         handoff_token = None
         handoff_drawn = []
+        navigation_token = None
+        navigation_notice = getattr(self, '_navigation_notice', None)
         localization_gate = getattr(self, '_localization_status_gate', None)
         localization_notice = None
         live_alert_for_output = None
@@ -2822,6 +3142,11 @@ class ArPathViewerNode(Node):
                     allow_recent=bool(base_localization_status.stable),
                 ) if robot_view_enabled and robot_view_expanded else (None, "")
             )
+            handoff_token = handoff_notice.snapshot() if handoff_notice else None
+            early_statuses = ((handoff_token[1],) if handoff_token is not None
+                              else ArPathViewerNode._elevator_status_for_frame(self))
+            navigation_token, navigation_statuses = ArPathViewerNode._navigation_status_for_frame(self)
+            early_statuses += navigation_statuses
             render_started_monotonic = time.monotonic()
             frame = render_frame(
                 image, [], state, detail=detail,
@@ -2835,6 +3160,8 @@ class ArPathViewerNode(Node):
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
                 stop_display=early_stop_display,
+                operator_statuses=early_statuses,
+                operator_status_drawn=(handoff_drawn.append if handoff_token or navigation_token else None),
                 operation_mode=operation_mode,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
@@ -3967,8 +4294,10 @@ class ArPathViewerNode(Node):
                 # This latch is independent of the following STOPPED heartbeat
                 # and remains until a verified new route session starts.
                 state = 'NAVIGATION HOLD'
-                detail = 'verified_route_completion_latched'
-                navigation_status = 'ROUTE COMPLETE'
+                failed_result = bool(route_completion.get('failed', False))
+                detail = ('verified_route_failure_latched' if failed_result
+                          else 'verified_route_completion_latched')
+                navigation_status = 'NAVIGATION FAILED' if failed_result else 'ROUTE COMPLETE'
                 waypoint_status = ''
                 final_waypoint_status = ''
                 segments = []
@@ -3992,7 +4321,7 @@ class ArPathViewerNode(Node):
                 success_age = self._ros_now_sec() - final_success[0]
                 if not 0.0 <= success_age <= 20.0:
                     self._final_waypoint_success = None
-                elif (navigation_status != "ROUTE COMPLETE"
+                elif (navigation_status not in ("ROUTE COMPLETE", "NAVIGATION FAILED")
                       and state not in ("ACTIVE", "PATH OUT OF VIEW")):
                     # The Follower's arrival threshold is not evidence
                     # that the next map or the entire route was completed.
@@ -4043,6 +4372,14 @@ class ArPathViewerNode(Node):
             handoff_token = handoff_notice.snapshot() if handoff_notice else None
             if handoff_token is not None:
                 operator_statuses.append(handoff_token[1])
+            # A verified Follower completion/fault supersedes the elevator
+            # heartbeat until its bounded notice expires. Never infer STOPPED.
+            elevator_statuses = ()
+            if handoff_token is None:
+                elevator_statuses = ArPathViewerNode._elevator_status_for_frame(self)
+                operator_statuses.extend(elevator_statuses)
+            navigation_token, navigation_statuses = ArPathViewerNode._navigation_status_for_frame(self)
+            operator_statuses.extend(navigation_statuses)
             person_lock = getattr(self, '_person_search_state_lock', None)
             if person_lock is None:
                 person_search_active = False
@@ -4082,7 +4419,18 @@ class ArPathViewerNode(Node):
                 ):
                     # Missing Path is expected during a confirmed timed hold.
                     # Keep all TF/localization and actual danger notices.
-                    if not (crosswalk_wait and state in ('NO PATH', 'PATH STALE')):
+                    # A missing waypoint Path is also expected when the Follower
+                    # independently reports a hold and the elevator is active.
+                    # No ownership claim or suppression of localization/TF faults.
+                    elevator_hold = bool(
+                        elevator_statuses and state in ('NO PATH', 'PATH STALE')
+                        and self._waypoint_progress_gate.navigation_hold_status(
+                            self._ros_now_sec()
+                        ) in ('STOPPED', 'TASK WAIT', 'PAUSED')
+                    )
+                    if not (elevator_hold or (
+                        crosswalk_wait and state in ('NO PATH', 'PATH STALE')
+                    )):
                         operator_statuses.append(state)
                 elif state == "LOCALIZATION UNSTABLE":
                     operator_statuses.append("LOCALIZATION UNSTABLE")
@@ -4097,6 +4445,24 @@ class ArPathViewerNode(Node):
             replan_gate = getattr(self, '_replanning_display_gate', None)
             if replan_gate is not None and replan_gate.update(state == "REPLANNING"):
                 operator_statuses.append("REPLANNING")
+            navigation_failure_display = ArPathViewerNode._navigation_failure_for_frame(
+                self,
+                physical_stop,
+                excluded=bool(
+                    person_search_active
+                    or crosswalk_wait
+                    or ArPathViewerNode._elevator_status_for_frame(self)
+                    or handoff_token is not None
+                    or 'RECOVERY ACTIVE' in navigation_statuses
+                    or 'WP SKIPPED' in navigation_statuses
+                ),
+            )
+            if navigation_failure_display is not None:
+                # If danger/localization has priority over the central card,
+                # retain a fault banner instead of silently hiding its reason.
+                operator_statuses.append(navigation_failure_display.reason)
+                if navigation_failure_display.reason in ('MAP SWITCH FAILED', 'ELEVATOR FAULT'):
+                    operator_statuses = [item for item in operator_statuses if item != 'MAP SWITCHING']
             mission_view = (
                 self._waypoint_progress_gate.current_view
                 or self._waypoint_progress_gate.last_verified_view
@@ -4108,11 +4474,15 @@ class ArPathViewerNode(Node):
                 frozen = route_completion['distance']
                 total = route_completion['total']
                 mission_display = MissionDisplay(
-                    passed=total, total=total,
+                    passed=route_completion.get('passed', total), total=total,
+                    next_number=(route_completion['waypoint_number']
+                                 if route_completion.get('failed') else None),
                     odom_distance_m=(frozen.observed_m if frozen.available else None),
                     odom_lower_bound=frozen.is_observed_lower_bound,
                     elapsed_sec=route_completion['elapsed_sec'],
                     finished=True,
+                    failed=bool(route_completion.get('failed', False)),
+                    failure_reason=route_completion.get('failure_reason', ''),
                 )
             if (
                 route_completion is None
@@ -4156,12 +4526,30 @@ class ArPathViewerNode(Node):
                 else:
                     self._mission_ui_cached = mission_display
                     self._mission_ui_last_update = ui_now
+            if (mission_display is None and navigation_failure_display is not None
+                    and route_completion is None):
+                # During a verified failed handoff, route progress is unknown
+                # but physical odometry and mission elapsed time remain live.
+                mission_display = MissionDisplay(
+                    odom_distance_m=(odom_snapshot.observed_m if odom_snapshot.available else None),
+                    odom_lower_bound=odom_snapshot.is_observed_lower_bound,
+                    elapsed_sec=(None if started is None else max(0.0, time.monotonic() - started)),
+                )
             if stop_display is not None:
                 reason = "人物探索中" if person_search_active else "理由不明"
                 if crosswalk_wait and not person_search_active:
                     reason = "横断歩道待機中"
                 elif not person_search_active and navigation_status == "UPDATING ROUTE":
                     reason = "経路更新中"
+                elif navigation_failure_display is not None:
+                    reason = {
+                        'PLANNER FAILED': '経路生成失敗後',
+                        'CONTROLLER FAILED': '経路追従失敗後',
+                        'NAVIGATION FAILED': '走行失敗後',
+                        'MAP SWITCH FAILED': 'マップ切替失敗',
+                        'ELEVATOR FAULT': 'エレベーター異常',
+                        'LOCALIZATION LOST': '自己位置ロスト',
+                    }.get(navigation_failure_display.reason, '理由不明')
                 stop_display = replace(stop_display, reason_japanese=reason)
             render_started_monotonic = time.monotonic()
             frame = render_frame(
@@ -4221,6 +4609,7 @@ class ArPathViewerNode(Node):
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
                 mission_display=mission_display,
+                navigation_failure_display=navigation_failure_display,
                 route_completion_panel=bool(
                     route_completion is not None and 0.0 <= (
                         time.monotonic() - route_completion['completed_monotonic']
@@ -4231,6 +4620,7 @@ class ArPathViewerNode(Node):
                 operator_status_drawn=(
                     handoff_drawn.append if (
                         handoff_token is not None or localization_notice is not None
+                        or navigation_token is not None
                     ) else None
                 ),
                 person_search_active=person_search_active,
@@ -4269,6 +4659,8 @@ class ArPathViewerNode(Node):
                     history_gate.mark_drawn(live_alert_for_output)
             if handoff_token is not None and handoff_drawn:
                 handoff_notice.mark_drawn(handoff_token, handoff_drawn[0])
+            if navigation_token is not None and handoff_drawn:
+                navigation_notice.mark_drawn(navigation_token, handoff_drawn[0])
             if localization_notice is not None and handoff_drawn:
                 localization_gate.mark_drawn(handoff_drawn[0])
         self._diagnostics.camera_pipeline(

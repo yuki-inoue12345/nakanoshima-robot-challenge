@@ -2207,3 +2207,36 @@ def test_measured_stop_reaches_recorded_pixels_even_without_image_tf(sync_wait):
     assert viewer_node.ArPathViewerNode._stop_display_for_frame(fake)[0] is not None
     clock[0] = 102.1
     assert viewer_node.ArPathViewerNode._stop_display_for_frame(fake) == (None, False)
+
+
+def test_transport_wait_between_frames_retires_old_large_warning_candidate():
+    from ar_path_viewer.navigation_notice import NavigationNoticeGate
+    fake = make_viewer()
+    fake._handoff_follower_name = 'koko_waypoint_follower'
+    fake._navigation_notice = NavigationNoticeGate()
+    fake._ros_now_sec = lambda: 100.0
+    cls = viewer_node.ArPathViewerNode
+    cls._on_reference_follower_state(fake, reference_follower_message())
+    context = ('a' * 64, 8, 4, 1, 21)
+    abort = '[WP:21] Nav2 aborted the waypoint: error_code=208 error_msg='
+    fake._ros_now_sec = lambda: 100.1
+    log = SimpleNamespace(name='koko_waypoint_follower', msg=abort, level=40,
+                          stamp=SimpleNamespace(sec=100, nanosec=100000000))
+    cls._on_follower_log(fake, log)
+    assert fake._navigation_notice.failure_snapshot(context) is not None
+    # No render occurs during loss and subsequent recovery of the parameter link.
+    fake._ros_now_sec = lambda: 100.2
+    cls._on_reference_follower_state(fake, reference_follower_message(
+        stamp=100.2, activity=0, allowed=False))
+    assert fake._navigation_notice.failure_snapshot(context) is None
+    # A new abort arriving during the unverified wait remains a small notice.
+    fake._ros_now_sec = lambda: 100.3
+    log.stamp.nanosec = 300000000
+    cls._on_follower_log(fake, log)
+    assert fake._navigation_notice.failure_snapshot(context) is None
+    assert fake._navigation_notice.snapshot(context)[0][1] == 'PLANNER FAILED'
+    fake._ros_now_sec = lambda: 100.4
+    cls._on_reference_follower_state(fake, reference_follower_message(
+        stamp=100.4, activity=8, allowed=False))
+    assert fake._navigation_notice.failure_snapshot(context) is None
+    assert fake._route_completion is None

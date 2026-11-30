@@ -22,6 +22,8 @@ from .operator_ui import (
     MissionDisplay,
     OperatorUiRenderer,
     StopDisplay,
+    _distance,
+    _elapsed,
 )
 
 
@@ -650,6 +652,7 @@ def render_frame(
     travel_distance_status: str = '',
     travel_distance_status_ja: str = '',
     mission_display: MissionDisplay | None = None,
+    navigation_failure_display=None,
     stop_display: StopDisplay | None = None,
     operator_statuses: Iterable[str] = (),
     person_search_active: bool = False,
@@ -685,6 +688,7 @@ def render_frame(
         robot_view_enabled = False
         robot_view_expanded = False
         mission_display = None
+        navigation_failure_display = None
         stop_display = None
         operator_statuses = ()
         person_search_active = False
@@ -698,9 +702,17 @@ def render_frame(
         if costmap_alert_history.age_sec <= minimum_sec:
             displayed_alert = costmap_alert_history.alert
             displayed_alert_status = costmap_alert_history.current_status
-    complete = navigation_status == "ROUTE COMPLETE"
+    failed = bool(navigation_status == "NAVIGATION FAILED"
+                  and mission_display is not None and mission_display.failed)
+    if navigation_status == "NAVIGATION FAILED" and not failed:
+        navigation_status = ""
+    complete = navigation_status == "ROUTE COMPLETE" or failed
     large_completion = bool(
         complete and route_completion_panel
+        and displayed_alert is None and localization_warning is None
+    )
+    large_navigation_failure = bool(
+        navigation_failure_display is not None and not complete
         and displayed_alert is None and localization_warning is None
     )
     hold_visible = costmap_sync_hold_age_sec is not None
@@ -775,13 +787,13 @@ def render_frame(
         _draw_bottom_badge(
             frame, final_waypoint_status, (230, 230, 230),
         )
-    if (navigation_status and navigation_status != "PERSON SEARCH FAULT"
+    if (navigation_status and navigation_status != "PERSON SEARCH FAULT" and not failed
             and (not complete or large_completion) and state in (
                 "ACTIVE", "PATH OUT OF VIEW", "REPLANNING", "NAVIGATION HOLD",
             )):
         _draw_navigation_status(frame, navigation_status)
     if (travel_distance_status
-            and (navigation_status == 'FINAL WP REACHED' or large_completion)):
+            and (navigation_status == 'FINAL WP REACHED' or (large_completion and not failed))):
         # Accumulated robot/odom displacement; never a planned path distance.
         _draw_bottom_badge(
             frame, travel_distance_status, (200, 245, 225), offset_y=30,
@@ -804,7 +816,74 @@ def render_frame(
         cv2.putText(frame, "ROUTE / MAP SWITCH NOT CONFIRMED",
                     (left + 30, top + 63), cv2.FONT_HERSHEY_SIMPLEX,
                     0.40, (226, 226, 226), 1, cv2.LINE_AA)
-    if state == "NAVIGATION HOLD" and large_completion:
+    if large_navigation_failure:
+        # Reversible display-only failure: MISSION/ODOM/TIME remain live and
+        # this panel disappears automatically when its verified inputs clear.
+        center_x, center_y = frame.shape[1] // 2, frame.shape[0] // 2
+        left, right = max(8, center_x - 229), min(frame.shape[1] - 8, center_x + 229)
+        top, bottom = max(52, center_y - 72), min(frame.shape[0] - 38, center_y + 72)
+        layer = frame.copy()
+        cv2.rectangle(layer, (left, top), (right, bottom), (14, 14, 68), -1)
+        cv2.addWeighted(layer, 0.87, frame, 0.13, 0.0, frame)
+        cv2.rectangle(frame, (left, top), (right, bottom), (40, 40, 250), 2)
+        cv2.putText(frame, "NAVIGATION FAILED", (left + 26, top + 34),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (100, 100, 255), 2,
+                    cv2.LINE_AA)
+        reason = str(navigation_failure_display.reason)
+        japanese = {
+            'PLANNER FAILED': '経路生成失敗',
+            'CONTROLLER FAILED': '経路追従失敗',
+            'NAVIGATION FAILED': '自律走行失敗',
+            'LOCALIZATION LOST': '自己位置ロスト',
+            'MAP SWITCH FAILED': 'マップ切り替え失敗',
+            'ELEVATOR FAULT': 'エレベーター異常',
+        }.get(reason, '走行異常')
+        draw_localized_label(
+            frame, (left + 14, top + 40, right - 14, top + 78),
+            japanese, reason, (230, 220, 255), 25,
+        )
+        draw_localized_label(
+            frame, (left + 14, top + 79, right - 14,
+                    top + 105 if mission_display is not None else bottom - 10),
+            '走行継続不能', 'NAVIGATION CANNOT CONTINUE',
+            (220, 220, 240), 19,
+        )
+        if mission_display is not None:
+            metrics = (
+                'ODOM ' + _distance(mission_display.odom_distance_m,
+                                    mission_display.odom_lower_bound)
+                + '  TIME ' + _elapsed(mission_display.elapsed_sec)
+            )
+            cv2.putText(frame, metrics, (left + 18, bottom - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48,
+                        (220, 220, 240), 1, cv2.LINE_AA)
+        # Remove the duplicate only when the large warning is actually drawn.
+        operator_statuses = tuple(
+            item for item in operator_statuses if item != reason
+        )
+    elif state == "NAVIGATION HOLD" and large_completion and failed:
+        # A failure result is distinct from the running red notice catalog.
+        center_x, center_y = frame.shape[1] // 2, frame.shape[0] // 2
+        left, right = max(8, center_x - 229), min(frame.shape[1] - 8, center_x + 229)
+        top, bottom = max(52, center_y - 72), min(frame.shape[0] - 38, center_y + 72)
+        layer = frame.copy()
+        cv2.rectangle(layer, (left, top), (right, bottom), (14, 14, 68), -1)
+        cv2.addWeighted(layer, 0.87, frame, 0.13, 0.0, frame)
+        cv2.rectangle(frame, (left, top), (right, bottom), (40, 40, 250), 2)
+        cv2.putText(frame, "NAVIGATION FAILED", (left + 26, top + 32),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (100, 100, 255), 2, cv2.LINE_AA)
+        draw_localized_label(frame, (left + 12, top + 36, right - 12, top + 66),
+                             '走行異常終了', 'RUN FAILED', (220, 220, 255), 24)
+        m = mission_display
+        progress = f"MISSION {m.passed} / {m.total} WP | FAILED WP #{m.next_number}"
+        cv2.putText(frame, progress, (left + 18, top + 85),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.44, (220, 220, 240), 1, cv2.LINE_AA)
+        metrics = "ODOM " + _distance(m.odom_distance_m, m.odom_lower_bound) + "  TIME " + _elapsed(m.elapsed_sec)
+        cv2.putText(frame, metrics, (left + 18, top + 107),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (220, 220, 240), 1, cv2.LINE_AA)
+        cv2.putText(frame, m.failure_reason or 'NAV2 GOAL ABORTED', (left + 18, bottom - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.43, (120, 120, 255), 1, cv2.LINE_AA)
+    elif state == "NAVIGATION HOLD" and large_completion:
         # Only an explicit, validated FINISHED state authorizes this panel.
         center_x = frame.shape[1] // 2
         center_y = frame.shape[0] // 2
@@ -823,20 +902,33 @@ def render_frame(
             cv2.FONT_HERSHEY_SIMPLEX, 0.85, (100, 255, 130), 2,
             cv2.LINE_AA,
         )
+        has_frozen_result = (
+            mission_display is not None and mission_display.finished
+            and not mission_display.failed
+        )
         draw_localized_label(
-            frame, (left + 18, top + 43, right - 18, top + 86),
+            frame, (left + 18, top + 43, right - 18,
+                    top + (76 if has_frozen_result else 86)),
             '走行終了', 'RUN FINISHED', (210, 255, 220), 26,
         )
         if travel_distance_status:
             draw_localized_label(
-                frame, (left + 14, top + 91, right - 14, bottom - 9),
+                frame, (left + 14, top + (78 if has_frozen_result else 91),
+                        right - 14, top + 104 if has_frozen_result else bottom - 9),
                 travel_distance_status_ja or travel_distance_status,
                 travel_distance_status, (225, 250, 230), 19,
+            )
+        if has_frozen_result:
+            elapsed = _elapsed(mission_display.elapsed_sec)
+            draw_localized_label(
+                frame, (left + 14, top + 106, right - 14, bottom - 9),
+                f'走行時間：{elapsed}', f'TIME {elapsed}', (225, 250, 230), 19,
             )
     if (complete and not large_completion
             and (mission_display is None or frame.shape != (480, 640, 3))):
         # Fallback for non-640x480 callers without a frozen MissionDisplay.
-        _draw_bottom_badge(frame, "ROUTE COMPLETE", (200, 245, 225))
+        _draw_bottom_badge(frame, "NAVIGATION FAILED" if failed else "ROUTE COMPLETE",
+                           (100, 100, 255) if failed else (200, 245, 225))
         _draw_bottom_badge(frame, travel_distance_status, (200, 245, 225),
                            offset_y=30)
     if state == "MAPPING READY":
@@ -918,7 +1010,7 @@ def render_frame(
         reserved.append((10, 104, min(475, frame.shape[1] - 10), 203))
     if localization_warning is not None:
         reserved.append((10, 207, min(410, frame.shape[1] - 10), 280))
-    if large_completion or state.startswith("MAPPING"):
+    if large_completion or large_navigation_failure or state.startswith("MAPPING"):
         reserved.append((80, 160, 560, 320))
     selected_status, status_rect = _OPERATOR_UI.draw_status(
         frame,

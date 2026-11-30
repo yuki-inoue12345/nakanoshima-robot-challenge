@@ -191,7 +191,34 @@ def test_feedback_never_creates_goal_without_status_identity():
     )
 
     assert LegacyFollowerBridge._active_goal(fake, 13.0) == (
+        None, 'legacy_action_status_stale'
+    )
+    # Even an observed empty selected-mode array cannot override an
+    # active goal in the other action mode.
+    fake._status_received_at['to_pose'] = 12.9
+    fake._active_goals['through_poses'] = ('02' * 16,)
+    assert LegacyFollowerBridge._active_goal(fake, 13.0) == (
+        None, 'legacy_nav2_action_mode_ambiguous'
+    )
+    fake._active_goals['through_poses'] = ()
+    assert LegacyFollowerBridge._active_goal(fake, 13.0) == (
+        None, 'legacy_inactive_goal_unverified'
+    )
+    fake._goal_uuid = goal_uuid
+    fake._last_goal_statuses = {
+        'to_pose': {'02' * 16: GoalStatus.STATUS_ABORTED},
+        'through_poses': {},
+    }
+    assert LegacyFollowerBridge._active_goal(fake, 13.0) == (
+        None, 'legacy_inactive_goal_unverified'
+    )
+    fake._last_goal_statuses['to_pose'][goal_uuid] = GoalStatus.STATUS_ABORTED
+    assert LegacyFollowerBridge._active_goal(fake, 13.0) == (
         None, 'legacy_nav2_goal_inactive'
+    )
+    fake._last_goal_statuses['through_poses']['03' * 16] = GoalStatus.STATUS_CANCELING
+    assert LegacyFollowerBridge._active_goal(fake, 13.0) == (
+        None, 'legacy_inactive_goal_unverified'
     )
 
 
@@ -504,7 +531,7 @@ def test_legacy_follower_parameters_load_exact_route_without_manual_selection(
     assert events[2][1].startswith('legacy_follower_verified route=')
 
 
-def test_parameter_service_loss_republishes_safe_hold():
+def test_parameter_service_loss_republishes_disallowed_wait():
     progress = SimpleNamespace(next_index=1, safe_end_index=2)
     published = []
     fake = SimpleNamespace(
@@ -522,7 +549,7 @@ def test_parameter_service_loss_republishes_safe_hold():
 
     assert published == [(
         progress,
-        WaypointFollowerState.ACTIVITY_HOLDING_STOP,
+        WaypointFollowerState.ACTIVITY_STARTING,
         False,
     )]
 

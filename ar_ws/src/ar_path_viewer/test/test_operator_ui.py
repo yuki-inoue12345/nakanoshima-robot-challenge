@@ -14,7 +14,14 @@ from ar_path_viewer.operator_ui import (
 
 
 def test_status_catalog_is_exact_requested_set_and_priority_is_safe():
-    assert len(STATUSES) == 23
+    assert len(STATUSES) == 24
+    assert "WP REACHED" not in STATUSES
+    assert STATUSES["CONTROLLER FAILED"].level == "red"
+    assert STATUSES["NAVIGATION FAILED"].level == "red"
+    assert "LOCALIZATION OK" not in STATUSES
+    assert "ROUTE COMPLETE" not in STATUSES
+    assert STATUSES["WP SKIPPED"].level == "amber"
+    assert STATUSES["RECOVERY ACTIVE"].level == "blue"
     assert "PERSON SEARCH FAULT" not in STATUSES
     assert STATUSES["PLANNER FAILED"].level == "red"
     assert STATUSES["REPLANNING"].level == "blue"
@@ -32,18 +39,10 @@ def test_replanning_requires_one_second_and_clears_on_success():
     assert not gate.update(False)
 
 
-def test_localization_initial_ok_and_recovery_have_bounded_durations():
+def test_localization_initial_ok_is_silent_and_recovery_has_bounded_duration():
     now = [0.0]
     gate = LocalizationStatusGate(clock=lambda: now[0])
-    assert gate.update(True) == "LOCALIZATION OK"
-    now[0] = 2.1  # higher priority notice hid initial OK
-    assert gate.update(True) == "LOCALIZATION OK"
-    gate.mark_drawn("MAP SWITCH COMPLETE")
-    now[0] = 3.0
-    gate.mark_drawn("LOCALIZATION OK")
-    now[0] = 4.9
-    assert gate.update(True) == "LOCALIZATION OK"
-    gate.mark_drawn("LOCALIZATION OK")  # no extension
+    assert gate.update(True) is None
     now[0] = 5.0
     assert gate.update(True) is None
     assert gate.update(False) is None
@@ -59,13 +58,13 @@ def test_localization_initial_ok_and_recovery_have_bounded_durations():
 
 def test_localization_notice_invalidates_on_loss_and_never_replays():
     gate = LocalizationStatusGate()
-    assert gate.update(True, now=1.0) == "LOCALIZATION OK"
-    gate.mark_drawn("LOCALIZATION OK", now=1.0)
+    assert gate.update(True, now=1.0) is None
     assert gate.update(False, now=1.1) is None
-    gate.mark_drawn("LOCALIZATION OK", now=1.2)
     assert gate.update(True, now=2.0) == "LOCALIZATION RECOVERED"
     assert gate.update(True, now=10.0) is None
     assert gate.update(True, now=11.0) is None
+    gate.reset_for_map()
+    assert gate.update(True, now=12.0) is None
 
 
 def test_stop_requires_fresh_stationary_motion_and_rotation_is_not_stop():

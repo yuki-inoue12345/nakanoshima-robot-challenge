@@ -102,3 +102,39 @@ def test_render_reports_actual_selected_banner_and_manual_mode_omits_it():
     render_frame(image, (), 'MAPPING READY', operator_statuses=['MAP SWITCH COMPLETE'],
                  operation_mode='manual_mapping', operator_status_drawn=drawn.append)
     assert not drawn
+
+
+def test_committed_fault_evidence_is_bound_and_waits_for_normal_banner():
+    now = [0.]
+    gate = HandoffNoticeGate(clock=lambda: now[0])
+    context = ('a' * 64, 24, 7, 11, 12)
+    fault = 'Elevator cycle failed: NG_SAFETY_STOP; no next waypoint will be sent'
+    gate.observe(NODE, '[WP:12] waiting for elevator cycle', 20, 100., 100., NODE,
+                 context, 99.9)
+    gate.observe(NODE, fault, 40, 101., 101., NODE, context, 100.9)
+    token = gate.snapshot()
+    assert token[1] == 'ELEVATOR FAULT'
+    assert gate.failure_snapshot(context) is None
+    gate.mark_drawn(token, token[1])
+    now[0] = 1.99
+    assert gate.failure_snapshot(context) is None
+    now[0] = 2.0
+    assert gate.snapshot() is None
+    assert gate.failure_snapshot(context) == (101., 'ELEVATOR FAULT', context)
+    assert gate.failure_snapshot((*context[:2], 8, 11, 12)) is None
+    assert gate.failure_snapshot(context) is None
+
+
+def test_unbound_or_wrong_waypoint_handoff_cannot_trigger_large_warning():
+    now = [0.]
+    gate = HandoffNoticeGate(clock=lambda: now[0])
+    context = ('a' * 64, 24, 7, 11, 12)
+    gate.observe(NODE, '[WP:13] waiting for elevator cycle', 20, 100., 100., NODE,
+                 context, 99.9)
+    gate.observe(NODE, 'Elevator refused: unsafe; no next waypoint will be sent',
+                 40, 101., 101., NODE, context, 100.9)
+    token = gate.snapshot()
+    gate.mark_drawn(token, token[1])
+    now[0] = 2.0
+    assert gate.snapshot() is None
+    assert gate.failure_snapshot(context) is None
