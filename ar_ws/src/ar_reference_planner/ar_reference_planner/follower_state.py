@@ -84,6 +84,21 @@ class FollowerSnapshot:
         )
 
 
+def finished_shape_reason(snapshot: FollowerSnapshot, route: Route) -> str:
+    """Validate the terminal index convention, never authorize a Path."""
+    count = len(route.waypoints)
+    if (snapshot.activity != WaypointFollowerState.ACTIVITY_FINISHED
+            or snapshot.reference_allowed):
+        return 'invalid_finished_activity'
+    if count <= 0 or snapshot.next_index != count:
+        return 'invalid_finished_index'
+    if snapshot.next_number != route.waypoints[-1].number:
+        return 'invalid_finished_waypoint_number'
+    if snapshot.safe_end_index != count - 1:
+        return 'invalid_finished_boundary'
+    return ''
+
+
 def validate_snapshot(
         snapshot: FollowerSnapshot, route: Route, map_frame: str,
         now_ns: int, maximum_age_sec: float) -> str:
@@ -94,12 +109,18 @@ def validate_snapshot(
         return 'route_hash_mismatch'
     if snapshot.waypoint_count != len(route.waypoints):
         return 'waypoint_count_mismatch'
-    if not 0 <= snapshot.next_index < len(route.waypoints):
-        return 'next_waypoint_index_out_of_range'
-    if route.waypoints[snapshot.next_index].number != snapshot.next_number:
-        return 'next_waypoint_number_mismatch'
-    if not snapshot.next_index <= snapshot.safe_end_index < len(route.waypoints):
-        return 'safe_section_end_index_out_of_range'
+    finished = snapshot.activity == WaypointFollowerState.ACTIVITY_FINISHED
+    if finished:
+        error = finished_shape_reason(snapshot, route)
+        if error:
+            return error
+    else:
+        if not 0 <= snapshot.next_index < len(route.waypoints):
+            return 'next_waypoint_index_out_of_range'
+        if route.waypoints[snapshot.next_index].number != snapshot.next_number:
+            return 'next_waypoint_number_mismatch'
+        if not snapshot.next_index <= snapshot.safe_end_index < len(route.waypoints):
+            return 'safe_section_end_index_out_of_range'
     if snapshot.stamp_ns <= 0:
         return 'zero_timestamp'
     age_ns = now_ns - snapshot.stamp_ns
@@ -107,6 +128,8 @@ def validate_snapshot(
         return 'future_timestamp'
     if age_ns > int(maximum_age_sec * 1_000_000_000):
         return f'stale_state age_sec={age_ns / 1e9:.3f}'
+    if finished:
+        return 'route_finished'
     if not snapshot.reference_allowed:
         return f'reference_disallowed activity={snapshot.activity}'
     return ''

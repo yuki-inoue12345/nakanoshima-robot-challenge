@@ -1,5 +1,6 @@
 """Test Launcher2/Follower automatic selection without robot hardware."""
 
+from dataclasses import replace
 import importlib.util
 import json
 import os
@@ -11,7 +12,7 @@ from ar_reference_planner.auto_supervisor import (
     make_reference_process_command,
     ReferencePlannerAutoSupervisor,
 )
-from ar_reference_planner.follower_state import FollowerSnapshot
+from ar_reference_planner.follower_state import FollowerSnapshot, validate_snapshot
 from ar_reference_planner.runtime_selection import (
     default_launcher_map_state_path,
     LauncherMapStateReader,
@@ -22,6 +23,7 @@ from ar_reference_planner.runtime_selection import (
 )
 from PIL import Image
 import pytest
+from robotbase_waypoint_interfaces.msg import WaypointFollowerState
 import yaml
 
 
@@ -736,3 +738,85 @@ def test_supervisor_uses_scoped_follower_get_service():
     ReferencePlannerAutoSupervisor._request_waypoint_parameter(fake, now=10.0)
     assert requested == [['waypoint_file']]
     assert fake._parameter_identity == ('a' * 64, 30)
+
+
+def test_finished_route_stops_only_reference_child_and_restarts_on_new_goal(tmp_path):
+    """Terminal heartbeat never authorizes a reference Path or warm child."""
+    selection = _selection(
+        tmp_path / '.launcher_state.yaml', _map(tmp_path, 'map_a'),
+        _route(tmp_path, 'route_a'),
+    )
+    route = selection.waypoint_selection.route
+    initial = _follower(route)
+    finished = replace(
+        initial, activity=WaypointFollowerState.ACTIVITY_FINISHED,
+        reference_allowed=False, next_index=len(route.waypoints),
+        next_number=route.waypoints[-1].number,
+    )
+    assert resolve_follower_waypoint(str(route.path), finished).valid
+    assert validate_snapshot(finished, route, 'map', finished.stamp_ns, 2.5) == (
+        'route_finished')
+    events = []
+    process = SimpleNamespace(running=True)
+
+    def stop():
+        events.append('stop')
+        process.running = False
+        return True
+
+    process.stop = stop
+    fake = SimpleNamespace(
+        _map_reader=SimpleNamespace(read=lambda: SelectionStatus(
+            selection.map_selection, 'map_verified')),
+        _follower=finished, _follower_received_at=10.0,
+        _follower_timeout=2.5, _active_selection=selection,
+        _process=process, _waypoint_status=SelectionStatus(
+            selection.waypoint_selection, 'waypoint_verified'),
+        _guard_map_route_transition=lambda candidate: (candidate, 'selection_verified'),
+        get_parameter=lambda name: SimpleNamespace(value='map'),
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(
+            nanoseconds=21_000_000_000)),
+        _invalidate=lambda reason, force=False: events.append(reason),
+        _close_child_state=lambda: events.append('close'),
+    )
+    desired, reason = ReferencePlannerAutoSupervisor._desired_selection(fake, 10.1)
+    assert desired is None and reason == 'route_finished'
+    ReferencePlannerAutoSupervisor._reconcile(fake, desired, reason, 10.1)
+    assert events == ['route_finished', 'close', 'stop', 'route_finished']
+    assert fake._active_selection is None
+    # Repeated terminal state, inactive heartbeat, and old goal do not restart.
+    for state in (
+        finished,
+        replace(initial, activity=WaypointFollowerState.ACTIVITY_HOLDING_STOP,
+                reference_allowed=False, stamp_ns=21_000_000_000),
+        replace(initial, stamp_ns=21_000_000_000),
+    ):
+        fake._follower = state
+        desired, _ = ReferencePlannerAutoSupervisor._desired_selection(fake, 10.2)
+        assert desired is None
+    assert events.count('stop') == 1
+    fake._follower = replace(initial, stamp_ns=21_000_000_000,
+                             goal_generation=initial.goal_generation + 1)
+    desired, reason = ReferencePlannerAutoSupervisor._desired_selection(fake, 10.3)
+    assert desired == selection and reason == 'selection_verified'
+    assert fake._completed_reference is None
+
+
+def test_finished_shape_and_time_are_verified(tmp_path):
+    """No false completion from malformed, stale, or ordinary stopped state."""
+    from ar_reference_planner.route import load_route
+    route = load_route(str(_route(tmp_path, 'route')))
+    finished = replace(_follower(route),
+                       activity=WaypointFollowerState.ACTIVITY_FINISHED,
+                       reference_allowed=False, next_index=len(route.waypoints),
+                       next_number=route.waypoints[-1].number)
+    for changed, expected in (
+        (replace(finished, next_index=2), 'invalid_finished_index'),
+        (replace(finished, next_number=999), 'invalid_finished_waypoint_number'),
+        (replace(finished, safe_end_index=2), 'invalid_finished_boundary'),
+        (replace(finished, reference_allowed=True), 'invalid_finished_activity'),
+    ):
+        assert validate_snapshot(changed, route, 'map', finished.stamp_ns, 2.5) == expected
+        assert not resolve_follower_waypoint(str(route.path), changed).valid
+    assert validate_snapshot(finished, route, 'map',
+                             finished.stamp_ns + 3_000_000_000, 2.5).startswith('stale_state')

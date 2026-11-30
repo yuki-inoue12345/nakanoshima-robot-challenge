@@ -655,6 +655,7 @@ def render_frame(
     person_search_active: bool = False,
     operation_mode: str = "autonomous",
     operator_status_drawn=None,
+    route_completion_panel: bool = True,
 ) -> np.ndarray:
     if state not in VALID_STATES:
         raise ValueError(f"unsupported viewer state: {state}")
@@ -687,6 +688,21 @@ def render_frame(
         stop_display = None
         operator_statuses = ()
         person_search_active = False
+    displayed_alert = costmap_alert
+    displayed_alert_status = "LIVE"
+    if displayed_alert is None and costmap_alert_history is not None:
+        minimum_sec = (
+            2.5 if costmap_alert_history.alert.kind in ("nearby", "lethal_path")
+            else 2.0
+        )
+        if costmap_alert_history.age_sec <= minimum_sec:
+            displayed_alert = costmap_alert_history.alert
+            displayed_alert_status = costmap_alert_history.current_status
+    complete = navigation_status == "ROUTE COMPLETE"
+    large_completion = bool(
+        complete and route_completion_panel
+        and displayed_alert is None and localization_warning is None
+    )
     hold_visible = costmap_sync_hold_age_sec is not None
     effective_costmap_alpha = (
         min(costmap_alpha * 0.46, 0.24)
@@ -759,14 +775,12 @@ def render_frame(
         _draw_bottom_badge(
             frame, final_waypoint_status, (230, 230, 230),
         )
-    if navigation_status and state in (
+    if navigation_status and (not complete or large_completion) and state in (
         "ACTIVE", "PATH OUT OF VIEW", "REPLANNING", "NAVIGATION HOLD"
     ):
         _draw_navigation_status(frame, navigation_status)
     if (travel_distance_status
-            and navigation_status in (
-                'FINAL WP REACHED', 'ROUTE COMPLETE',
-            )):
+            and (navigation_status == 'FINAL WP REACHED' or large_completion)):
         # Accumulated robot/odom displacement; never a planned path distance.
         _draw_bottom_badge(
             frame, travel_distance_status, (200, 245, 225), offset_y=30,
@@ -789,8 +803,7 @@ def render_frame(
         cv2.putText(frame, "ROUTE / MAP SWITCH NOT CONFIRMED",
                     (left + 30, top + 63), cv2.FONT_HERSHEY_SIMPLEX,
                     0.40, (226, 226, 226), 1, cv2.LINE_AA)
-    if (state == "NAVIGATION HOLD"
-            and navigation_status == "ROUTE COMPLETE"):
+    if state == "NAVIGATION HOLD" and large_completion:
         # Only an explicit, validated FINISHED state authorizes this panel.
         center_x = frame.shape[1] // 2
         center_y = frame.shape[0] // 2
@@ -819,6 +832,12 @@ def render_frame(
                 travel_distance_status_ja or travel_distance_status,
                 travel_distance_status, (225, 250, 230), 19,
             )
+    if (complete and not large_completion
+            and (mission_display is None or frame.shape != (480, 640, 3))):
+        # Fallback for non-640x480 callers without a frozen MissionDisplay.
+        _draw_bottom_badge(frame, "ROUTE COMPLETE", (200, 245, 225))
+        _draw_bottom_badge(frame, travel_distance_status, (200, 245, 225),
+                           offset_y=30)
     if state == "MAPPING READY":
         # Camera may start long before teleop/SLAM: no distance counted yet.
         _draw_bottom_badge(
@@ -880,21 +899,6 @@ def render_frame(
         )
     if debug_overlay:
         draw_costmap_explanation(frame, costmap_explanation)
-    displayed_alert = costmap_alert
-    displayed_alert_status = "LIVE"
-    if displayed_alert is None and costmap_alert_history is not None:
-        minimum_sec = (
-            2.5 if costmap_alert_history.alert.kind in ("nearby", "lethal_path")
-            else 2.0
-        )
-        if costmap_alert_history.age_sec <= minimum_sec:
-            displayed_alert = costmap_alert_history.alert
-            displayed_alert_status = costmap_alert_history.current_status
-    draw_costmap_alert(frame, displayed_alert, displayed_alert_status)
-    # The independent recent-alert panel was intentionally retired.  The
-    # history gate remains available to diagnostics; it is never presented as
-    # a current alert.
-    draw_localization_warning(frame, localization_warning)
     if robot_view_enabled:
         if robot_view_expanded:
             draw_robot_view_panel(
@@ -902,12 +906,18 @@ def render_frame(
                 status=costmap_minimap_status,
             )
         draw_robot_view_tab(frame, robot_view_expanded)
+    # Safety information is foreground; the review panel must not cover it.
+    draw_costmap_alert(frame, displayed_alert, displayed_alert_status)
+    # The independent recent-alert panel was intentionally retired.  The
+    # history gate remains available to diagnostics; it is never presented as
+    # a current alert.
+    draw_localization_warning(frame, localization_warning)
     reserved = []
     if displayed_alert is not None:
         reserved.append((10, 104, min(475, frame.shape[1] - 10), 203))
     if localization_warning is not None:
         reserved.append((10, 207, min(410, frame.shape[1] - 10), 280))
-    if navigation_status == "ROUTE COMPLETE" or state.startswith("MAPPING"):
+    if large_completion or state.startswith("MAPPING"):
         reserved.append((80, 160, 560, 320))
     selected_status, status_rect = _OPERATOR_UI.draw_status(
         frame,
@@ -917,7 +927,7 @@ def render_frame(
     )
     if operator_status_drawn is not None and status_rect is not None:
         operator_status_drawn(selected_status)
-    if navigation_status != "ROUTE COMPLETE" and not state.startswith("MAPPING"):
+    if not large_completion and not state.startswith("MAPPING"):
         _OPERATOR_UI.draw_mission(
             frame, mission_display, stop_display, reserved=tuple(reserved)
         )

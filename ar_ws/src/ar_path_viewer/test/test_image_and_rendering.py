@@ -967,3 +967,55 @@ def test_measured_rotate_is_visible_during_goal_update_hold():
                            navigation_status='UPDATING ROUTE',
                            observed_rotation_status='ROTATE RIGHT')
     assert not np.array_equal(rotated[48:130, 400:], base[48:130, 400:])
+
+
+def test_completed_route_compact_panel_releases_camera_center():
+    from ar_path_viewer.operator_ui import MissionDisplay
+    image = np.zeros((480, 640, 3), np.uint8)
+    mission = MissionDisplay(passed=8, total=8, odom_distance_m=12.5,
+                             elapsed_sec=80.0, finished=True)
+    kwargs = dict(navigation_status='ROUTE COMPLETE', mission_display=mission,
+                  travel_distance_status='ODOM TRAVELED: ~12.5 m',
+                  debug_overlay=False)
+    large = render_frame(image, [], 'NAVIGATION HOLD', **kwargs)
+    compact = render_frame(image, [], 'NAVIGATION HOLD',
+                           route_completion_panel=False, **kwargs)
+    assert np.count_nonzero(large[170:310, 90:550]) > 3000
+    assert np.array_equal(compact[170:310, 90:550], image[170:310, 90:550])
+    assert np.count_nonzero(compact[400:478, 8:338]) > 1000
+    # Danger preempts the center panel, including during its first five seconds.
+    warning = CostmapAlert('LETHAL', 'nearby', 'nearest_lethal_m=0.2')
+    warned = render_frame(image, [], 'NAVIGATION HOLD',
+                          costmap_alert=warning, **kwargs)
+    assert np.array_equal(warned[210:310, 90:550], image[210:310, 90:550])
+    assert np.array_equal(warned[400:478, 8:338], compact[400:478, 8:338])
+
+
+def test_warning_foreground_is_not_covered_by_expanded_robot_view():
+    from ar_path_viewer.rendering import draw_costmap_alert
+    image = np.zeros((480, 640, 3), np.uint8)
+    alert = CostmapAlert('LETHAL', 'nearby', 'nearest_lethal_m=0.2')
+    kwargs = dict(robot_view_enabled=True, robot_view_expanded=True,
+                  debug_overlay=False)
+    baseline = render_frame(image, [], 'ACTIVE', **kwargs)
+    expected = baseline.copy()
+    draw_costmap_alert(expected, alert)
+    actual = render_frame(image, [], 'ACTIVE', costmap_alert=alert, **kwargs)
+    # The old draw order obscured x420..475 of the alert; compare the full
+    # overlapping ROI to independently drawing the original warning last.
+    assert np.array_equal(actual[120:205, 420:478], expected[120:205, 420:478])
+    assert np.array_equal(actual[300:390, 420:640], baseline[300:390, 420:640])
+
+
+def test_held_warning_has_same_foreground_priority_as_live_warning():
+    from ar_path_viewer.rendering import draw_costmap_alert
+    image = np.zeros((480, 640, 3), np.uint8)
+    alert = CostmapAlert('HIGH', 'high_path', 'path_distance_m=0.2')
+    kwargs = dict(robot_view_enabled=True, robot_view_expanded=True,
+                  debug_overlay=False)
+    expected = render_frame(image, [], 'ACTIVE', **kwargs)
+    draw_costmap_alert(expected, alert, 'CLEARED')
+    actual = render_frame(image, [], 'ACTIVE',
+                          costmap_alert_history=CostmapAlertHistory(alert, 1.0, 'CLEARED'),
+                          **kwargs)
+    assert np.array_equal(actual[120:205, 420:478], expected[120:205, 420:478])

@@ -213,3 +213,19 @@ def test_periodic_same_goal_heartbeats_keep_reference_visible_but_gap_expires():
 
     assert gate.state(105.71)[0] == 'INVALID'
     assert 'follower_state_stale' in gate.reason
+
+
+def test_finished_follower_clears_reference_without_index_error():
+    gate = ReferencePathGate()
+    assert gate.update_follower(follower(), 100.0)
+    assert gate.update_reference(reference(), 100.0)
+    finished = follower(index=10, activity=9, allowed=False)
+    finished.safe_section_end_index = 9
+    assert not gate.update_follower(finished, 100.0)
+    assert gate.state(100.0) == ("INVALID", None, "route_finished")
+    assert not gate.update_reference(reference(), 100.0)
+    finished.safe_section_end_index = 8
+    assert not gate.update_follower(finished, 100.0)
+    assert gate.reason == "invalid_finished_state"
+    assert gate.update_follower(follower(generation=8), 100.0)
+    assert gate.update_reference(reference(generation=8), 100.0)

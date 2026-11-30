@@ -30,7 +30,7 @@ from robotbase_waypoint_interfaces.msg import (
     WaypointFollowerState,
 )
 
-from .follower_state import FollowerSnapshot
+from .follower_state import FollowerSnapshot, validate_snapshot
 from .live_map_monitor import LiveMapMonitor
 from .process_group import ReferencePlannerProcess
 from .runtime_selection import (
@@ -448,7 +448,33 @@ class ReferencePlannerAutoSupervisor(Node):
         candidate = RuntimeSelection(
             map_status.value, self._waypoint_status.value
         )
-        return self._guard_map_route_transition(candidate)
+        desired, reason = self._guard_map_route_transition(candidate)
+        if desired is None:
+            return desired, reason
+        follower = self._follower
+        finished = (getattr(follower, 'activity', None)
+                    == WaypointFollowerState.ACTIVITY_FINISHED)
+        completed = getattr(self, '_completed_reference', None)
+        if finished or completed is not None:
+            error = validate_snapshot(
+                follower, desired.waypoint_selection.route,
+                str(self.get_parameter('map_frame').value),
+                self.get_clock().now().nanoseconds, self._follower_timeout,
+            )
+            if finished:
+                if error == 'route_finished':
+                    self._completed_reference = follower
+                    return None, 'route_finished'
+                return None, f'finished_state_unverified reason={error}'
+            # A STOPPED/paused heartbeat after success is not a new mission.
+            # Retain the terminal gate through outages and wait for a fresh,
+            # verified navigation goal, even if the same route is selected.
+            if (error or follower.stamp_ns <= completed.stamp_ns
+                    or (follower.route_sha256 == completed.route_sha256
+                        and follower.goal_generation <= completed.goal_generation)):
+                return None, 'route_finished_waiting_for_new_navigation'
+            self._completed_reference = None
+        return desired, reason
 
     def _guard_map_route_transition(
         self, candidate: RuntimeSelection
@@ -717,9 +743,12 @@ class ReferencePlannerAutoSupervisor(Node):
         # The public writer belongs to this Supervisor for its lifetime.
         self._state_publisher.publish(state)
         self._last_invalid_reason = reason
-        self.get_logger().warning(
-            f'reference_auto_unavailable reason={reason}'
-        )
+        if reason.startswith('route_finished'):
+            self.get_logger().info(f'reference_auto_idle reason={reason}')
+        else:
+            self.get_logger().warning(
+                f'reference_auto_unavailable reason={reason}'
+            )
 
     def _open_child_state(self) -> str:
         """Subscribe to a unique private topic before spawning each launch."""

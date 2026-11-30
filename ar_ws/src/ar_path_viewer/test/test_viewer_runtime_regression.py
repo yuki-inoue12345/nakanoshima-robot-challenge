@@ -448,6 +448,7 @@ def test_plan_remaining_distance_tracks_only_fresh_follower_goal(monkeypatch):
 
 def test_verified_route_completion_is_recorded_and_survives_stopped(monkeypatch):
     rendered = []
+    ui = []
 
     def render(image, segments, state, *args, **kwargs):
         rendered.append((
@@ -455,6 +456,7 @@ def test_verified_route_completion_is_recorded_and_survives_stopped(monkeypatch)
             kwargs.get('navigation_status', ''),
             kwargs.get('travel_distance_status', ''),
         ))
+        ui.append((kwargs.get('route_completion_panel'), kwargs.get('mission_display')))
         frame = image.copy()
         frame[0, 0] = (12, 34, 56)
         return frame
@@ -481,6 +483,9 @@ def test_verified_route_completion_is_recorded_and_survives_stopped(monkeypatch)
     assert rendered[-1][:2] == ('NAVIGATION HOLD', 'ROUTE COMPLETE')
     assert '0.2 m' in first_distance
     assert tuple(fake._writer.frames[-1][0, 0]) == (12, 34, 56)
+    assert ui[-1][0] is True and ui[-1][1].finished
+    frozen_mission = ui[-1][1]
+    fake._route_completion['completed_monotonic'] -= 6.0
 
     # Later odometry and the legacy inactive heartbeat cannot alter or erase
     # the already verified completion result written into the recording.
@@ -494,6 +499,7 @@ def test_verified_route_completion_is_recorded_and_survives_stopped(monkeypatch)
         'NAVIGATION HOLD', 'ROUTE COMPLETE', first_distance
     )
     assert len(fake._writer.frames) == 2
+    assert ui[-1] == (False, frozen_mission)
 
 
 def test_through_poses_shows_only_plan_remaining_distance(monkeypatch):

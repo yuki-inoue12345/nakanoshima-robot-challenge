@@ -17,6 +17,7 @@ _VALID_MODES = {"to_pose", "through_poses"}
 _FOLLOWER_SCHEMA_VERSION = 1
 _REFERENCE_SCHEMA_VERSION = 2
 _NAVIGATING_ACTIVITY = 1
+_FINISHED_ACTIVITY = 9
 
 
 def _stamp_sec(stamp) -> float:
@@ -119,7 +120,6 @@ class ReferencePathGate:
                     f"follower_frame={message.header.frame_id!r} "
                     f"expected={self.expected_frame!r}"
                 )
-            identity = self._identity(message)
             stamp = _stamp_sec(message.header.stamp)
             age = float(now_ros_sec) - stamp
             if stamp <= 0.0:
@@ -128,6 +128,18 @@ class ReferencePathGate:
                 raise ValueError("follower_future_timestamp")
             if age > self.follower_timeout_sec:
                 raise ValueError(f"follower_state_stale age={age:.3f}s")
+            if int(message.activity) == _FINISHED_ACTIVITY:
+                count = int(message.waypoint_count)
+                if (count > 0 and int(message.next_waypoint_index) == count
+                        and int(message.safe_section_end_index) == count - 1
+                        and not bool(message.reference_allowed)
+                        and _HASH_PATTERN.fullmatch(str(message.route_sha256))
+                        and str(message.navigation_mode) in _VALID_MODES):
+                    # This only denies reference authorization. The independent
+                    # route-completion latch still requires verified final goal.
+                    raise ValueError("route_finished")
+                raise ValueError("invalid_finished_state")
+            identity = self._identity(message)
             if (
                 int(message.activity) != _NAVIGATING_ACTIVITY
                 or not bool(message.reference_allowed)

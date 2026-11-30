@@ -36,6 +36,8 @@ def test_verified_finished_state_freezes_and_survives_later_odom():
         _travel_session_lock=threading.RLock(),
         _session_distance_meter=meter,
         _route_completion=None,
+        _mission_started_monotonic=0.0,
+        _mission_start_index=2,
         _ros_now_sec=lambda: 100.0,
         _log_info=logs.append,
     )
@@ -43,6 +45,8 @@ def test_verified_finished_state_freezes_and_survives_later_odom():
         fake, _finished_message()
     )
     frozen = fake._route_completion['distance']
+    assert fake._route_completion['total'] == 8
+    assert fake._route_completion['elapsed_sec'] == fake._route_completion['completed_monotonic']
     meter.observe(10.0, 0.0, 10.0)
     assert abs(frozen.observed_m - 1.0) < 1e-10
     assert meter.freeze() == frozen

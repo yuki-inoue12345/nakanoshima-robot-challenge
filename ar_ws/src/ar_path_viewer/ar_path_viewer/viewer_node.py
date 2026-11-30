@@ -1945,11 +1945,18 @@ class ArPathViewerNode(Node):
             if self._route_completion is not None:
                 return
             snapshot = self._session_distance_meter.freeze()
+            completed_at = time.monotonic()
+            started_at = getattr(self, '_mission_started_monotonic', None)
+            start_index = int(getattr(self, '_mission_start_index', 0))
             self._route_completion = {
                 'identity': (route, count),
                 'goal_generation': generation,
                 'waypoint_number': number,
                 'completed_ros_sec': self._ros_now_sec(),
+                'completed_monotonic': completed_at,
+                'elapsed_sec': (None if started_at is None
+                                else max(0.0, completed_at - started_at)),
+                'total': max(1, count - start_index),
                 'distance': snapshot,
             }
         self._log_info(
@@ -4004,6 +4011,16 @@ class ArPathViewerNode(Node):
             )
             odom_snapshot = self._session_distance_meter.live_snapshot()
             started = getattr(self, '_mission_started_monotonic', None)
+            if route_completion is not None:
+                frozen = route_completion['distance']
+                total = route_completion['total']
+                mission_display = MissionDisplay(
+                    passed=total, total=total,
+                    odom_distance_m=(frozen.observed_m if frozen.available else None),
+                    odom_lower_bound=frozen.is_observed_lower_bound,
+                    elapsed_sec=route_completion['elapsed_sec'],
+                    finished=True,
+                )
             if (
                 route_completion is None
                 and getattr(self, '_operation_mode', 'autonomous') == 'autonomous'
@@ -4139,6 +4156,11 @@ class ArPathViewerNode(Node):
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
                 mission_display=mission_display,
+                route_completion_panel=bool(
+                    route_completion is not None and 0.0 <= (
+                        time.monotonic() - route_completion['completed_monotonic']
+                    ) < 5.0
+                ),
                 stop_display=stop_display,
                 operator_statuses=operator_statuses,
                 operator_status_drawn=(

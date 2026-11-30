@@ -14,9 +14,10 @@ from pathlib import Path
 import time
 from typing import Mapping
 
+from robotbase_waypoint_interfaces.msg import WaypointFollowerState
 import yaml
 
-from .follower_state import FollowerSnapshot
+from .follower_state import finished_shape_reason, FollowerSnapshot
 from .keepout_config import (
     KeepoutConfigurationError,
     KeepoutSelection,
@@ -222,10 +223,15 @@ def resolve_follower_waypoint(
         return SelectionStatus(None, 'follower_waypoint_route_hash_mismatch')
     if len(route.waypoints) != follower.waypoint_count:
         return SelectionStatus(None, 'follower_waypoint_count_mismatch')
-    if not 0 <= follower.next_index < len(route.waypoints):
-        return SelectionStatus(None, 'follower_waypoint_index_out_of_range')
-    if route.waypoints[follower.next_index].number != follower.next_number:
-        return SelectionStatus(None, 'follower_waypoint_number_mismatch')
+    if follower.activity == WaypointFollowerState.ACTIVITY_FINISHED:
+        error = finished_shape_reason(follower, route)
+        if error:
+            return SelectionStatus(None, error)
+    else:
+        if not 0 <= follower.next_index < len(route.waypoints):
+            return SelectionStatus(None, 'follower_waypoint_index_out_of_range')
+        if route.waypoints[follower.next_index].number != follower.next_number:
+            return SelectionStatus(None, 'follower_waypoint_number_mismatch')
     return SelectionStatus(
         WaypointSelection(route), 'follower_waypoint_verified'
     )

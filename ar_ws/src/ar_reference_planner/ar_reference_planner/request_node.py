@@ -845,6 +845,8 @@ class ReferencePathRequestNode(Node):
             or text.startswith('goal_transport_error ')
         ):
             return 80
+        if text == 'follower_state_unavailable reason=route_finished':
+            return 75
         if text.startswith('follower_state_unavailable reason='):
             return 70
         if text.startswith('follower_state_changed '):

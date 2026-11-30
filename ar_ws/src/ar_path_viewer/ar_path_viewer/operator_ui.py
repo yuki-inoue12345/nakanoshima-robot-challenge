@@ -27,6 +27,7 @@ class MissionDisplay:
     odom_distance_m: float | None = None
     odom_lower_bound: bool = False
     elapsed_sec: float | None = None
+    finished: bool = False
 
 
 @dataclass(frozen=True)
@@ -398,6 +399,8 @@ class OperatorUiRenderer:
             progress = f"{mission.passed} / {mission.total} WP" if valid else "-- / -- WP"
             percent = int(100 * mission.passed / mission.total) if valid else None
             next_text = f"NEXT WP #{mission.next_number}" if type(mission.next_number) is int else "NEXT WP --"
+            if mission.finished:
+                next_text = "ROUTE COMPLETE"
             key = (progress, percent, next_text, _distance(mission.next_distance_m), _distance(mission.odom_distance_m, mission.odom_lower_bound), _elapsed(mission.elapsed_sec))
             if key != self._mission_key:
                 card = self._card(MISSION_RECT, COLORS["green"][0])
@@ -407,7 +410,8 @@ class OperatorUiRenderer:
                 cv2.rectangle(card, (10, 22), (319, 26), (65, 65, 65), -1)
                 if percent:
                     cv2.rectangle(card, (10, 22), (10 + int(309 * percent / 100), 26), COLORS["green"][0], -1)
-                self._put(card, next_text + "  " + _distance(mission.next_distance_m), 10, 47, scale=0.49)
+                next_line = next_text if mission.finished else next_text + "  " + _distance(mission.next_distance_m)
+                self._put(card, next_line, 10, 47, scale=0.49)
                 self._put(card, "ODOM " + _distance(mission.odom_distance_m, mission.odom_lower_bound), 10, 68, scale=0.38, max_width=190)
                 self._put(card, "TIME " + _elapsed(mission.elapsed_sec), 208, 68, scale=0.38, max_width=112)
                 self._mission_key, self._mission_card = key, card
