@@ -35,6 +35,8 @@ class NavigationFailureDisplay:
     reason: str
     evidence_stamp: float
     elapsed_sec: float
+    waypoint_number: int | None = None
+    mission_context: tuple | None = None
 
 
 class NavigationFailureDisplayGate:
@@ -138,4 +140,7 @@ class NavigationFailureDisplayGate:
         immediate = immediate and reason in ('MAP SWITCH FAILED', 'ELEVATOR FAULT')
         if not immediate and elapsed < self.hold_sec:
             return None
-        return NavigationFailureDisplay(reason, stamp, elapsed)
+        return NavigationFailureDisplay(
+            reason, stamp, elapsed, context[4] if len(context) == 5 else None,
+            context if len(context) == 5 else None,
+        )

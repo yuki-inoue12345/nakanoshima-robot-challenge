@@ -105,6 +105,7 @@ from .route_destination import destination_from_reference_state
 from .handoff_notice import HandoffNoticeGate
 from .navigation_notice import NavigationNoticeGate
 from .mission_failure import NavigationFailureDisplayGate
+from .result_display import ArrivalEvidence, CompletionMotionGate
 from .elevator_observation import (
     ElevatorObservation, TOPIC as ELEVATOR_STATE_TOPIC, elevator_source_gid,
     message_timing,
@@ -657,6 +658,8 @@ class ArPathViewerNode(Node):
         self._session_distance_meter = SessionOdomTravelDistanceMeter()
         autonomous_ui = self._operation_mode == "autonomous"
         self._stop_motion_gate = StopMotionGate() if autonomous_ui else None
+        self._completion_motion = CompletionMotionGate() if autonomous_ui else None
+        self._arrival_evidence = ArrivalEvidence() if autonomous_ui else None
         self._stop_observation_lock = threading.RLock()
         self._stop_rx_count = 0
         self._stop_fresh_count = 0
@@ -1752,6 +1755,18 @@ class ArPathViewerNode(Node):
                         epoch += 1
                     self._localization_loss_odom_epoch = epoch
                     self._localization_loss_odom = (stamp, position.x, position.y, epoch)
+            completion_motion = getattr(self, '_completion_motion', None)
+            if completion_motion is not None:
+                moving = None
+                if self._stop_last_input == 'fresh':
+                    linear = math.hypot(velocity.linear.x, velocity.linear.y)
+                    angular = velocity.angular.z
+                    if math.isfinite(linear) and math.isfinite(angular):
+                        moving = linear > gate.linear_mps or abs(angular) > gate.angular_rps
+                completion_motion.observe(
+                    getattr(self, '_route_completion', None),
+                    moving=moving, stamp=stamp, now=now,
+                )
             candidate = gate.candidate_since
             if candidate is None:
                 self._stop_candidate_distance = None
@@ -2027,7 +2042,11 @@ class ArPathViewerNode(Node):
                 return
             snapshot = self._session_distance_meter.freeze()
             completed_at = time.monotonic()
+            arrival = getattr(self, '_arrival_evidence', None)
+            arrivals = None if arrival is None else arrival.summary(identity)
             self._route_completion = {
+                'reached': None if arrivals is None else arrivals.reached,
+                'reached_exact': arrivals is not None and arrivals.exact,
                 'identity': identity,
                 'goal_generation': view.goal_generation,
                 'waypoint_number': view.next_number,
@@ -2071,6 +2090,15 @@ class ArPathViewerNode(Node):
                     if loss.related_failure(nav.failure_snapshot(context), context, now):
                         nav.discard_failure()
                 loss.reset(stamp)
+        arrival = getattr(self, '_arrival_evidence', None)
+        if (arrival is not None and not getattr(self, '_map_transition_pending', False)
+                and getattr(self, '_route_completion', None) is None):
+            arrival.observe(
+                message.name, message.msg, getattr(message, 'level', 0),
+                float(message.stamp.sec) + 1e-9 * float(message.stamp.nanosec),
+                self._ros_now_sec(), getattr(self, '_handoff_follower_name', ''),
+                getattr(self, '_autonomous_session_identity', None),
+            )
         navigation = getattr(self, '_navigation_notice', None)
         if navigation is not None and str(message.name).lstrip('/') in (
                 'planner_server', 'controller_server', 'behavior_server', 'bt_navigator',
@@ -2354,8 +2382,12 @@ class ArPathViewerNode(Node):
                     if handoff is not None:
                         handoff.discard_failure()
                 self._route_completion = None
+                self._mission_ui_cached = None
                 self._final_waypoint_success = None
                 self._mission_start_index = int(message.next_waypoint_index)
+                arrival = getattr(self, '_arrival_evidence', None)
+                if arrival is not None:
+                    arrival.reset(identity, self._mission_start_index)
                 if (
                     not map_transition
                     and (
@@ -2381,6 +2413,12 @@ class ArPathViewerNode(Node):
                     f'map_transition={str(map_transition).lower()} '
                     f'odom_and_elapsed_preserved={str(map_transition).lower()}'
                 )
+            arrival = getattr(self, '_arrival_evidence', None)
+            if arrival is not None:
+                stamp = ArPathViewerNode._message_stamp(message)
+                if stamp is not None:
+                    arrival.goal(identity, int(message.next_waypoint_index),
+                                 int(message.next_waypoint_number), generation, stamp)
 
     def _accept_verified_route_completion(self, message) -> None:
         """Latch completion and one immutable odometry result."""
@@ -2408,6 +2446,10 @@ class ArPathViewerNode(Node):
             completed_at = time.monotonic()
             started_at = getattr(self, '_mission_started_monotonic', None)
             start_index = int(getattr(self, '_mission_start_index', 0))
+            arrival = getattr(self, '_arrival_evidence', None)
+            arrivals = None if arrival is None else arrival.summary(
+                (route, count), complete=True, final_index=count - 1,
+            )
             self._route_completion = {
                 'identity': (route, count),
                 'goal_generation': generation,
@@ -2418,6 +2460,8 @@ class ArPathViewerNode(Node):
                                 else max(0.0, completed_at - started_at)),
                 'total': max(1, count - start_index),
                 'distance': snapshot,
+                'reached': None if arrivals is None else arrivals.reached,
+                'reached_exact': arrivals is not None and arrivals.exact,
             }
         self._log_info(
             'route_completion_latched '
@@ -2506,6 +2550,12 @@ class ArPathViewerNode(Node):
         if handoff is not None:
             handoff.discard_failure()
         self._mission_start_index = current.next_index
+        arrival = getattr(self, '_arrival_evidence', None)
+        if arrival is not None:
+            identity = (current.route_sha256, current.waypoint_count)
+            arrival.reset(identity, current.next_index)
+            arrival.goal(identity, current.next_index, current.next_number,
+                         current.goal_generation, current.stamp_sec)
         self._mission_last_view = current
         self._mission_ui_cached = None
         self._log_info(
@@ -4563,6 +4613,8 @@ class ArPathViewerNode(Node):
                     finished=True,
                     failed=bool(route_completion.get('failed', False)),
                     failure_reason=route_completion.get('failure_reason', ''),
+                    reached=route_completion.get('reached'),
+                    reached_exact=route_completion.get('reached_exact', False),
                 )
             if (
                 route_completion is None
@@ -4577,7 +4629,13 @@ class ArPathViewerNode(Node):
                     if progress is not None and state in ("ACTIVE", "PATH OUT OF VIEW")
                     else None
                 )
+                arrival = getattr(self, '_arrival_evidence', None)
+                arrivals = None if arrival is None else arrival.summary(
+                    (mission_view.route_sha256, mission_view.waypoint_count),
+                )
                 mission_display = MissionDisplay(
+                    reached=None if arrivals is None else arrivals.reached,
+                    reached_exact=arrivals is not None and arrivals.exact,
                     passed=max(
                         0, mission_view.next_index - int(getattr(
                             self, '_mission_start_index', mission_view.next_index
@@ -4601,16 +4659,32 @@ class ArPathViewerNode(Node):
                 ui_now = time.monotonic()
                 last_ui = getattr(self, '_mission_ui_last_update', 0.0)
                 cached_ui = getattr(self, '_mission_ui_cached', None)
-                if cached_ui is not None and ui_now - last_ui < 0.25:
+                if (navigation_failure_display is None and cached_ui is not None
+                        and ui_now - last_ui < 0.25):
                     mission_display = cached_ui
                 else:
                     self._mission_ui_cached = mission_display
                     self._mission_ui_last_update = ui_now
             if (mission_display is None and navigation_failure_display is not None
                     and route_completion is None):
-                # During a verified failed handoff, route progress is unknown
-                # but physical odometry and mission elapsed time remain live.
+                # A handoff can intentionally invalidate the current route
+                # view. Only the already correlated failure context may
+                # supply the old route's progress; never use a stale UI cache.
+                context = navigation_failure_display.mission_context
+                start = getattr(self, '_mission_start_index', None)
+                passed = total = None
+                arrivals = None
+                if (context is not None and context[:2] == getattr(
+                        self, '_autonomous_session_identity', None)
+                        and type(start) is int and 0 <= start <= context[3] < context[1]):
+                    passed, total = context[3] - start, context[1] - start
+                    arrival = getattr(self, '_arrival_evidence', None)
+                    arrivals = None if arrival is None else arrival.summary(context[:2])
                 mission_display = MissionDisplay(
+                    passed=passed, total=total,
+                    next_number=navigation_failure_display.waypoint_number,
+                    reached=None if arrivals is None else arrivals.reached,
+                    reached_exact=arrivals is not None and arrivals.exact,
                     odom_distance_m=(odom_snapshot.observed_m if odom_snapshot.available else None),
                     odom_lower_bound=odom_snapshot.is_observed_lower_bound,
                     elapsed_sec=(None if started is None else max(0.0, time.monotonic() - started)),
@@ -4693,9 +4767,9 @@ class ArPathViewerNode(Node):
                 mission_display=mission_display,
                 navigation_failure_display=navigation_failure_display,
                 route_completion_panel=bool(
-                    route_completion is not None and 0.0 <= (
-                        time.monotonic() - route_completion['completed_monotonic']
-                    ) < 5.0
+                    route_completion is not None
+                    and (getattr(self, '_completion_motion', None) is None
+                         or not self._completion_motion.dismissed(route_completion))
                 ),
                 stop_display=stop_display,
                 operator_statuses=operator_statuses,

@@ -499,7 +499,32 @@ def test_verified_route_completion_is_recorded_and_survives_stopped(monkeypatch)
         'NAVIGATION HOLD', 'ROUTE COMPLETE', first_distance
     )
     assert len(fake._writer.frames) == 2
+    assert ui[-1] == (True, frozen_mission)
+
+    # No timer-based dismissal. Fresh physical movement (including a turn
+    # with no active Follower) dismisses only the center card, not the result.
+    from ar_path_viewer.operator_ui import StopMotionGate
+    from ar_path_viewer.result_display import CompletionMotionGate
+    clock = [100.0]
+    fake._ros_now_sec = lambda: clock[0]
+    fake._stop_motion_gate = StopMotionGate(clock=lambda: clock[0])
+    fake._completion_motion = CompletionMotionGate()
+    fake._stop_observation_lock = threading.RLock()
+    fake._stop_rx_count = fake._stop_fresh_count = 0
+    fake._stop_last_age = fake._stop_last_stamp = None
+    fake._stop_last_input = 'waiting_for_odometry'
+    fake._str = lambda name: 'robot/odom' if name == 'rotation_odom_frame' else 'map'
+    for i in range(7):
+        clock[0] = 100.125 + .25 * i
+        msg = viewer_node.Odometry()
+        msg.header.frame_id = 'robot/odom'
+        ns = int(round(clock[0] * 1e9))
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(ns, 10**9)
+        msg.twist.twist.angular.z = .4
+        viewer_node.ArPathViewerNode._on_stop_odom(fake, msg)
+    viewer_node.ArPathViewerNode._tick(fake)
     assert ui[-1] == (False, frozen_mission)
+    assert fake._route_completion is not None
 
 
 def test_through_poses_shows_only_plan_remaining_distance(monkeypatch):
@@ -2240,3 +2265,49 @@ def test_transport_wait_between_frames_retires_old_large_warning_candidate():
         stamp=100.4, activity=8, allowed=False))
     assert fake._navigation_notice.failure_snapshot(context) is None
     assert fake._route_completion is None
+
+
+def test_verified_arrivals_survive_skips_and_freeze_in_result():
+    from ar_path_viewer.result_display import ArrivalEvidence
+
+    fake = make_viewer()
+    fake._arrival_evidence = ArrivalEvidence()
+    fake._handoff_follower_name = 'koko_waypoint_follower'
+    now = [100.0]
+    fake._ros_now_sec = lambda: now[0]
+
+    def state(index, generation, number, activity=1, allowed=True):
+        viewer_node.ArPathViewerNode._on_reference_follower_state(
+            fake, reference_follower_message(stamp=now[0], index=index,
+                                             generation=generation, number=number,
+                                             activity=activity, allowed=allowed),
+        )
+
+    def notice(text, level):
+        sec = int(now[0])
+        viewer_node.ArPathViewerNode._on_follower_log(
+            fake, SimpleNamespace(name='koko_waypoint_follower', msg=text,
+                                  level=level, stamp=SimpleNamespace(
+                                      sec=sec, nanosec=int((now[0] - sec) * 1e9))),
+        )
+
+    state(5, 20, 25)
+    now[0] = 100.125
+    notice('[WP:25] threshold reached at 0.30 m', 20)
+    now[0] = 100.25
+    state(6, 21, 26)
+    now[0] = 100.375
+    notice('[WP:26] Skipping failed waypoint and continuing to next waypoint '
+           '(stop_on_failure=false)', 30)
+    now[0] = 100.5
+    state(7, 22, 27)
+    now[0] = 100.625
+    state(8, 22, 27, activity=9, allowed=False)
+    result = fake._route_completion
+    assert result['total'] == 3
+    assert result['reached'] == 2 and result['reached_exact']
+    now[0] = 101.0
+    state(0, 23, 20)
+    assert fake._route_completion is None
+    assert fake._arrival_evidence.summary(('a' * 64, 8)).reached == 0
+    assert result['reached'] == 2

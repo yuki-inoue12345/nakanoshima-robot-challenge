@@ -354,33 +354,40 @@ def test_route_complete_displays_frozen_elapsed_with_distance(monkeypatch, elaps
     from ar_path_viewer.operator_ui import MissionDisplay
 
     calls = []
+    texts = []
     original = rendering.draw_localized_label
+    put_text = cv2.putText
 
     def recording_label(frame, rect, japanese, fallback, color, height):
         calls.append((rect, japanese, fallback))
         return original(frame, rect, japanese, fallback, color, height)
 
+    def recording_text(frame, text, *args, **kwargs):
+        texts.append(text)
+        return put_text(frame, text, *args, **kwargs)
+
+    rendering._result_card.cache_clear()
     monkeypatch.setattr(rendering, 'draw_localized_label', recording_label)
+    monkeypatch.setattr(cv2, 'putText', recording_text)
     image = np.zeros((480, 640, 3), np.uint8)
     mission = MissionDisplay(passed=24, total=24, odom_distance_m=824.5,
-                             elapsed_sec=elapsed_sec, finished=True)
+                             elapsed_sec=elapsed_sec, finished=True,
+                             reached=24, reached_exact=True)
     kwargs = dict(navigation_status='ROUTE COMPLETE', mission_display=mission,
                   travel_distance_status='ODOM TRAVELED: ~824.5 m',
                   travel_distance_status_ja='走行距離：約 824.5 m')
     large = rendering.render_frame(image, [], 'NAVIGATION HOLD', **kwargs)
-    assert [item[1] for item in calls] == [
-        '走行終了', '走行距離：約 824.5 m', f'走行時間：{expected}',
-    ]
-    assert calls[-1][2] == f'TIME {expected}'
-    assert calls[0][0][3] <= calls[1][0][1]
-    assert calls[1][0][3] <= calls[2][0][1]
-    x1, y1, x2, y2 = calls[-1][0]
-    assert np.count_nonzero(large[y1:y2, x1:x2, 1] > 150) > 10
+    assert [item[1] for item in calls] == ['走行終了', '走行距離', '走行時間']
+    assert '824.50 m' in texts and expected in texts
+    assert '24 / 24 WP' in texts and '100%' in texts
+    assert calls[1][0][2] < calls[2][0][0]
+    assert np.count_nonzero(large[290:335, 90:550, 1] > 150) > 10
     calls.clear()
     compact = rendering.render_frame(image, [], 'NAVIGATION HOLD',
                                      route_completion_panel=False, **kwargs)
-    assert not any(item[1].startswith('走行時間：') for item in calls)
+    assert not calls
     assert np.array_equal(compact[170:310, 90:550], image[170:310, 90:550])
+    rendering._result_card.cache_clear()
 
 
 def test_normal_overlay_hides_technical_detail_but_debug_mode_keeps_it():
@@ -1020,7 +1027,7 @@ def test_completed_route_compact_panel_releases_camera_center():
     assert np.count_nonzero(large[170:310, 90:550]) > 3000
     assert np.array_equal(compact[170:310, 90:550], image[170:310, 90:550])
     assert np.count_nonzero(compact[400:478, 8:338]) > 1000
-    # Danger preempts the center panel, including during its first five seconds.
+    # Danger preempts the center panel, including while the persistent result is visible.
     warning = CostmapAlert('LETHAL', 'nearby', 'nearest_lethal_m=0.2')
     warned = render_frame(image, [], 'NAVIGATION HOLD',
                           costmap_alert=warning, **kwargs)
