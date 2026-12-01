@@ -415,22 +415,11 @@ class OperatorUiRenderer:
                 next_text = "NAVIGATION FAILED" + (f" WP #{mission.next_number}" if type(mission.next_number) is int else "")
             elif mission.finished:
                 next_text = "ROUTE COMPLETE"
-                if (valid and type(mission.reached) is int
-                        and 0 <= mission.reached <= mission.total):
-                    heading = "WP REACHED" if mission.reached_exact else "到達確認済み"
-                    next_text += " | PROGRESS " + shown_percent
-                    progress = f"{mission.reached} / {mission.total} WP"
-                    percent = 100 * mission.reached // mission.total
-                    shown_percent = f"{percent}%"
             accent = COLORS["red" if mission.failed else "green"][0]
             key = (heading, progress, shown_percent, next_text, mission.failed, _distance(mission.next_distance_m), _distance(mission.odom_distance_m, mission.odom_lower_bound), _elapsed(mission.elapsed_sec))
             if key != self._mission_key:
                 card = self._card(MISSION_RECT, accent)
-                if heading == "到達確認済み":
-                    draw_localized_label(card, (9, 3, 88, 19), heading,
-                                         "CONFIRMED WP", (180, 180, 180), 12)
-                else:
-                    self._put(card, heading, 10, 15, (180, 180, 180), 0.37)
+                self._put(card, heading, 10, 15, (180, 180, 180), 0.37)
                 self._put(card, progress, 91, 16, max_width=150, scale=0.47)
                 self._put(card, shown_percent, 267, 16, accent, 0.43, 50)
                 cv2.rectangle(card, (10, 22), (319, 26), (65, 65, 65), -1)

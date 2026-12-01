@@ -676,18 +676,20 @@ def _result_card(failed, reason, terminal, progress, percent, reached,
         draw_localized_label(card, (12, 38, 448, 80),
                              '走行終了', 'RUN FINISHED', pale, 26)
     cv2.line(card, (18, 88), (441, 88), muted, 1)
-    put('MISSION / WP REACHED', 18, 105, muted, .39, max_width=230)
-    if reached_percent is not None and not reached_exact:
-        draw_localized_label(card, (180, 92, 302, 108),
-                             '到達確認済み', 'CONFIRMED', muted, 13)
-    put(reached, 18, 127, pale, .66, 1, max_width=300)
-    rate = '--%' if reached_percent is None else f'{reached_percent}%'
+    put('MISSION PROGRESS', 18, 105, muted, .39, max_width=230)
+    put(progress, 18, 127, pale, .66, 1, max_width=300)
+    rate = '--%' if percent is None else f'{percent}%'
     put(rate, 442, 127, accent, .83, 2, max_width=135, align='right')
     cv2.rectangle(card, (18, 134), (441, 140), muted, -1)
-    if reached_percent is not None and reached_percent > 0:
-        cv2.rectangle(card, (18, 134), (18 + 423 * reached_percent // 100, 140), border, -1)
-    progress_rate = '--%' if percent is None else f'{percent}%'
-    put(f'WP PROGRESS  {progress}  |  {progress_rate}', 18, 160, pale, .49, max_width=424)
+    if percent is not None and percent > 0:
+        cv2.rectangle(card, (18, 134), (18 + 423 * percent // 100, 140), border, -1)
+    reached_rate = '--%' if reached_percent is None else f'{reached_percent}%'
+    confirmed_only = reached_percent is not None and not reached_exact
+    put(f'WP REACHED  {reached}  |  {reached_rate}', 18, 160, pale, .49,
+        max_width=300 if confirmed_only else 424)
+    if confirmed_only:
+        draw_localized_label(card, (326, 146, 442, 163),
+                             '到達確認済み', 'CONFIRMED', muted, 13)
     if failed and wp is not None:
         put(f'FAILED WP #{wp}', 18, 178, accent, .46, max_width=424)
     cv2.line(card, (18, 183), (441, 183), muted, 1)

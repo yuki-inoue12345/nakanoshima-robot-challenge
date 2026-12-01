@@ -123,7 +123,7 @@ def test_arrival_clock_rewind_discards_previous_evidence():
     assert evidence.summary(IDENTITY).reached == 0
 
 
-def test_large_cards_share_layout_and_show_reached_not_skips(monkeypatch):
+def test_large_cards_show_progress_as_primary_and_arrival_as_secondary(monkeypatch):
     texts = []
     put = cv2.putText
 
@@ -146,16 +146,19 @@ def test_large_cards_share_layout_and_show_reached_not_skips(monkeypatch):
                              odom_distance_m=12.5, elapsed_sec=48., finished=True)
     success = rendering.render_frame(image, [], 'NAVIGATION HOLD',
                                      navigation_status='ROUTE COMPLETE', mission_display=mission)
-    assert '4 / 5 WP' in texts and '80%' in texts
+    assert 'MISSION PROGRESS' in texts
+    assert '5 / 5 WP' in texts and '100%' in texts
     assert ('到達確認済み', 'CONFIRMED') not in labels
-    assert 'WP PROGRESS  5 / 5 WP  |  100%' in texts
+    assert 'WP REACHED  4 / 5 WP  |  80%' in texts
+    left, top, _, _ = rendering._result_rect(image)
+    assert tuple(success[top + 137, left + 435]) == (50, 240, 100)
     assert '12.50 m' in texts and '00:48' in texts
     texts.clear()
     # Cache is independent of the input camera pixels.
     success2 = rendering.render_frame(image, [], 'NAVIGATION HOLD',
                                       navigation_status='ROUTE COMPLETE', mission_display=mission)
     assert np.array_equal(success, success2)
-    assert '4 / 5 WP' not in texts
+    assert '5 / 5 WP' not in texts
     failure = NavigationFailureDisplay('LOCALIZATION LOST', 100., 20., 44)
     live = replace(mission, passed=3, reached=2, reached_exact=False, finished=False,
                    next_number=99)
@@ -163,11 +166,14 @@ def test_large_cards_share_layout_and_show_reached_not_skips(monkeypatch):
     red = rendering.render_frame(image, [], 'NAVIGATION HOLD', mission_display=live,
                                  navigation_failure_display=failure, robot_view_enabled=True,
                                  robot_view_expanded=True)
-    assert '2 / 5 WP' in texts and '40%' in texts
+    assert '3 / 5 WP' in texts and '60%' in texts
     assert ('到達確認済み', 'CONFIRMED') in labels
     assert not any(text.startswith('>=') for text in texts)
     assert 'FAILED WP #44' in texts and 'FAILED WP #99' not in texts
-    assert 'WP PROGRESS  3 / 5 WP  |  60%' in texts
+    assert 'WP REACHED  2 / 5 WP  |  40%' in texts
+    left, top, _, _ = rendering._result_rect(image)
+    assert tuple(red[top + 137, left + 250]) == (40, 40, 250)
+    assert tuple(red[top + 137, left + 300]) == (165, 165, 215)
     left, top, right, bottom = rendering._result_rect(image)
     assert red[top + 10, left + 10, 2] == 68  # result drawn above robot view
     assert bottom <= 349 and right <= 640
@@ -178,7 +184,7 @@ def test_large_cards_share_layout_and_show_reached_not_skips(monkeypatch):
     rendering._result_card.cache_clear()
 
 
-def test_compact_success_retains_arrival_and_progress(monkeypatch):
+def test_compact_success_retains_progress_only(monkeypatch):
     renderer = OperatorUiRenderer()
     texts = []
     put = renderer._put
@@ -201,8 +207,46 @@ def test_compact_success_retains_arrival_and_progress(monkeypatch):
     mission = MissionDisplay(passed=5, total=5, reached=4, reached_exact=False,
                              odom_distance_m=12.5, elapsed_sec=48., finished=True)
     renderer.draw_mission(frame, mission)
-    assert ('到達確認済み', 'CONFIRMED WP') in labels
-    assert '4 / 5 WP' in texts and '80%' in texts
-    assert not any(text.startswith('>=') for text in texts)
-    assert 'ROUTE COMPLETE | PROGRESS 100%' in texts
+    assert ('到達確認済み', 'CONFIRMED WP') not in labels
+    assert 'MISSION' in texts and '5 / 5 WP' in texts and '100%' in texts
+    assert '4 / 5 WP' not in texts and '80%' not in texts
+    assert 'ROUTE COMPLETE' in texts
+    assert tuple(renderer._mission_card[24, 315]) == operator_ui.COLORS['green'][0]
     assert 'ODOM 12.50 m' in texts and 'TIME 00:48' in texts
+
+
+@pytest.mark.parametrize('finished', [False, True])
+def test_compact_card_is_independent_of_arrival_evidence(finished):
+    renderer = OperatorUiRenderer()
+    mission = MissionDisplay(passed=5 if finished else 3, total=5,
+                             reached=2, reached_exact=False, finished=finished,
+                             next_number=4, next_distance_m=4.2,
+                             odom_distance_m=12.5, elapsed_sec=48.)
+    frame = np.zeros((480, 640, 3), np.uint8)
+    renderer.draw_mission(frame, mission)
+    for reached, exact in [(None, False), (0, True), (5, True)]:
+        other = np.zeros_like(frame)
+        renderer.draw_mission(other, replace(mission, reached=reached, reached_exact=exact))
+        assert np.array_equal(frame, other)
+
+
+def test_large_result_unknown_progress_is_not_inferred_from_arrival(monkeypatch):
+    texts = []
+    original = cv2.putText
+
+    def capture(frame, text, *args, **kwargs):
+        texts.append(text)
+        return original(frame, text, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, 'putText', capture)
+    rendering._result_card.cache_clear()
+    image = np.zeros((480, 640, 3), np.uint8)
+    mission = MissionDisplay(total=5, reached=4, reached_exact=False)
+    failure = NavigationFailureDisplay('LOCALIZATION LOST', 100., 20., None)
+    frame = rendering.render_frame(image, [], 'NAVIGATION HOLD', mission_display=mission,
+                                   navigation_failure_display=failure)
+    assert '-- / -- WP' in texts and '--%' in texts
+    assert 'WP REACHED  4 / 5 WP  |  80%' in texts
+    left, top, _, _ = rendering._result_rect(image)
+    assert tuple(frame[top + 137, left + 30]) == (165, 165, 215)
+    rendering._result_card.cache_clear()
