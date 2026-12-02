@@ -218,9 +218,20 @@ class NavigationNoticeGate:
             now = self._clock()
             context = tuple(mission_identity) if mission_identity is not None else None
             if self._notice is not None and self._notice_context != context:
-                self._notice = None
-                self._notice_context = None
-                self._drawn = None
+                previous = self._notice_context
+                # A skip is a bounded historical event, not a failure of the
+                # new goal. Carry it only into the verified immediate successor
+                # on the same route; never across a missing or different route.
+                successor = (self._notice[1] == 'WP SKIPPED'
+                             and previous is not None and context is not None
+                             and len(previous) == len(context) == 5
+                             and previous[:2] == context[:2]
+                             and context[2] > previous[2]
+                             and context[3] == previous[3] + 1)
+                if not successor:
+                    self._notice = None
+                    self._notice_context = None
+                    self._drawn = None
             if self._recovery is not None and self._recovery_context != context:
                 self._recovery = None
                 self._recovery_context = None

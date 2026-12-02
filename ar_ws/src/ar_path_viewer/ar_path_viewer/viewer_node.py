@@ -703,6 +703,7 @@ class ArPathViewerNode(Node):
         self._map_data_not_before = None
         self._person_search_active = False
         self._person_search_active_received_monotonic = 0.0
+        self._person_search_last_source_ns = -1
         self._person_search_state_lock = (
             threading.Lock() if autonomous_ui else None
         )
@@ -1039,9 +1040,16 @@ class ArPathViewerNode(Node):
         self._person_search_active_subscription = None
         self._follower_log_subscription = None
         if self._operation_mode == "autonomous":
+            # V8 repeats its actual worker state every 0.5 s. Do not request
+            # retained Bool samples whose source could already have exited.
+            search_qos = QoSProfile(
+                history=HistoryPolicy.KEEP_LAST, depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.VOLATILE,
+            )
             self._person_search_active_subscription = self.create_subscription(
                 Bool, self._str("person_search_active_topic"),
-                self._on_person_search_active, reference_state_qos,
+                self._on_person_search_active, search_qos,
             )
             self._follower_log_subscription = self.create_subscription(
                 Log, '/rosout', self._on_follower_log, 100,
@@ -1826,15 +1834,34 @@ class ArPathViewerNode(Node):
             diagnostic.stop_observation(*diagnostic_args)
         return result, stopped
 
-    def _on_person_search_active(self, message: Bool) -> None:
-        """Observe V8 worker activity; this callback never controls V8."""
+    def _on_person_search_active(self, message: Bool, message_info) -> None:
+        """Observe only fresh V8 worker activity; never control the worker."""
         if getattr(self, "_operation_mode", "autonomous") != "autonomous":
             return
-        active = bool(message.data)
+        timing = message_timing(message_info)
+        try:
+            endpoints = self.get_publishers_info_by_topic(
+                self._str("person_search_active_topic"))
+            source_ok = (len(endpoints) == 1
+                         and endpoints[0].node_name == 'camera_all_in_one_person_search'
+                         and endpoints[0].node_namespace == '/'
+                         and endpoints[0].topic_type == 'std_msgs/msg/Bool')
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            source_ok = False
+        now_wall = time.time_ns()
+        age = None if timing is None else (now_wall - timing[0]) / 1e9
+        fresh = (source_ok and timing is not None
+                 and timing[1] <= now_wall and 0.0 <= age <= 1.5)
         with self._person_search_state_lock:
             previous = self._person_search_active
+            if fresh:
+                if timing[0] <= getattr(self, '_person_search_last_source_ns', -1):
+                    return  # Duplicate/reordered source sample cannot revive UI.
+                self._person_search_last_source_ns = timing[0]
+            active = bool(message.data) and fresh
             self._person_search_active = active
-            self._person_search_active_received_monotonic = time.monotonic()
+            self._person_search_active_received_monotonic = (
+                time.monotonic() - age if fresh else 0.0)
         if active != previous:
             self._log_info(f"person_search_ui active={str(active).lower()}")
 
@@ -2216,6 +2243,12 @@ class ArPathViewerNode(Node):
     def _on_reference_follower_state(
         self, message: WaypointFollowerState
     ) -> None:
+        # Reject reordered messages before odometry, mission, completion or
+        # reference-path consumers can observe the older snapshot.
+        progress_gate = self._waypoint_progress_gate
+        older = getattr(progress_gate, 'is_older_state', None)
+        if older is not None and older(message):
+            return
         meter = getattr(self, '_odom_distance_meter', None)
         if meter is not None:
             try:

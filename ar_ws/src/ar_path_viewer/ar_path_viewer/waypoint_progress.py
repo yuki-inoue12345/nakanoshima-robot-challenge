@@ -62,6 +62,7 @@ class WaypointProgressGate:
         self._last_verified_view: WaypointGoalView | None = None
         self._activity: FollowerActivityView | None = None
         self._lock = threading.RLock()
+        self._last_state_stamp = None
         self.reason = 'waiting_for_follower_state'
 
     @staticmethod
@@ -86,7 +87,19 @@ class WaypointProgressGate:
         with self._lock:
             return self._update_locked(message, now_ros_sec, path_generation)
 
+    def is_older_state(self, message) -> bool:
+        """Reject reordered snapshots before any caller consumes their state."""
+        with self._lock:
+            try:
+                stamp = _stamp_sec(message.header.stamp)
+            except (AttributeError, TypeError, ValueError):
+                return False
+            return (self._last_state_stamp is not None
+                    and math.isfinite(stamp) and stamp < self._last_state_stamp)
+
     def _update_locked(self, message, now_ros_sec: float, path_generation: int) -> bool:
+        if self.is_older_state(message):
+            return False
         try:
             if int(message.schema_version) != _SCHEMA_VERSION:
                 raise ValueError('unsupported_follower_schema')
@@ -106,7 +119,7 @@ class WaypointProgressGate:
                 raise ValueError('invalid_navigation_mode')
             stamp = _stamp_sec(message.header.stamp)
             age = float(now_ros_sec) - stamp
-            if stamp <= 0.0:
+            if not math.isfinite(stamp) or not math.isfinite(age) or stamp <= 0.0:
                 raise ValueError('follower_zero_timestamp')
             if age < -0.5:
                 raise ValueError('follower_future_timestamp')
@@ -119,6 +132,7 @@ class WaypointProgressGate:
             self.clear(str(exc))
             return False
 
+        self._last_state_stamp = stamp
         last_verified = WaypointGoalView(
             route_hash,
             index,
@@ -181,7 +195,7 @@ class WaypointProgressGate:
         if age < -0.5 or age > self.timeout_sec:
             self.clear(f'follower_state_stale age={age:.3f}s')
             return None
-        return _ACTIVITY_STATUS.get(activity.activity, 'STOPPED')
+        return _ACTIVITY_STATUS.get(activity.activity, 'UNVERIFIED')
 
     def label(
         self,
@@ -324,8 +338,7 @@ class WaypointProgressGate:
     def failure_evidence(self, now_ros_sec):
         """For large warnings require explicit activity=HOLDING_STOP.
 
-        The ordinary UI has a legacy STOPPED fallback for unknown activity.
-        That fallback must not authorize a large failure warning.
+        Unverified activity must never authorize a large failure warning.
         """
         with self._lock:
             hold = self._navigation_hold_status_locked(now_ros_sec)

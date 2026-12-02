@@ -2157,8 +2157,14 @@ def test_person_search_ui_uses_dedicated_actual_worker_topic_state():
     fake._person_search_active = False
     messages = []
     fake._log_info = messages.append
+    fake._str = lambda _key: '/koko/person_search/active'
+    fake.get_publishers_info_by_topic = lambda _topic: [SimpleNamespace(
+        node_name='camera_all_in_one_person_search', node_namespace='/',
+        topic_type='std_msgs/msg/Bool')]
+    now = viewer_node.time.time_ns()
     viewer_node.ArPathViewerNode._on_person_search_active(
-        fake, SimpleNamespace(data=True)
+        fake, SimpleNamespace(data=True),
+        {'source_timestamp': now - 1_000_000, 'received_timestamp': now},
     )
     assert fake._person_search_active is True
     assert messages == ['person_search_ui active=true']
@@ -2311,3 +2317,35 @@ def test_verified_arrivals_survive_skips_and_freeze_in_result():
     assert fake._route_completion is None
     assert fake._arrival_evidence.summary(('a' * 64, 8)).reached == 0
     assert result['reached'] == 2
+
+def test_audit_stage2_person_search_rejects_old_ambiguous_and_reordered_samples(monkeypatch):
+    fake = SimpleNamespace(
+        _person_search_state_lock=threading.Lock(), _person_search_active=False,
+        _person_search_last_source_ns=-1, _log_info=lambda _msg: None,
+        _str=lambda _key: '/koko/person_search/active',
+    )
+    endpoint = SimpleNamespace(node_name='camera_all_in_one_person_search',
+                               node_namespace='/', topic_type='std_msgs/msg/Bool')
+    endpoints = [endpoint]
+    fake.get_publishers_info_by_topic = lambda _topic: endpoints
+    wall = 100_000_000_000
+    monkeypatch.setattr(viewer_node.time, 'time_ns', lambda: wall)
+    monkeypatch.setattr(viewer_node.time, 'monotonic', lambda: 20.0)
+    def emit(active, ns):
+        viewer_node.ArPathViewerNode._on_person_search_active(
+            fake, SimpleNamespace(data=active),
+            {'source_timestamp': ns, 'received_timestamp': wall})
+    emit(True, wall - 2_000_000_000)
+    assert not fake._person_search_active
+    emit(True, wall - 400_000_000)
+    assert fake._person_search_active
+    assert fake._person_search_active_received_monotonic == pytest.approx(19.6)
+    emit(False, wall - 300_000_000)
+    emit(True, wall - 400_000_000)
+    assert not fake._person_search_active
+    endpoints.append(endpoint)
+    emit(True, wall - 200_000_000)
+    assert not fake._person_search_active
+    endpoints.pop()
+    emit(True, wall - 100_000_000)
+    assert fake._person_search_active

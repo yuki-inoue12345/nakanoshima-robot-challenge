@@ -456,3 +456,59 @@ def test_bad_then_good_map_between_ticks_cannot_revive_request():
     assert node._active_generation == 3
     assert node._request_invalidated == 'environment_changed'
     assert reasons == ['keepout_not_ready reason=map_content_mismatch']
+
+def test_audit_stage2_requester_rejects_reordered_goal_after_stop(tmp_path):
+    route = load_route(str(route_file(tmp_path)))
+    fake = SimpleNamespace(_follower_state=None, _state_identity=None,
+                           _route=route, _target_length=11., _last_follower_source_ns=None)
+    fake._state_error = lambda s: validate_snapshot(s, route, 'map', NOW_NS, 2.5)
+    fake._invalidate = lambda _reason: None
+    fake._cancel_outdated_request = lambda: None
+    fake.get_logger = lambda: SimpleNamespace(info=lambda _message: None)
+    fake._make_state_unavailable = lambda reason: ReferencePathRequestNode._make_state_unavailable(fake, reason)
+    def emit(ns, index, generation, stopped=False):
+        m = state_for(route, index=index, generation=generation)
+        m.header.stamp.sec, m.header.stamp.nanosec = divmod(ns, 1_000_000_000)
+        if stopped:
+            m.activity = WaypointFollowerState.ACTIVITY_HOLDING_STOP
+            m.reference_allowed = False
+        ReferencePathRequestNode._follower_state_callback(fake, m)
+    emit(NOW_NS - 400_000_000, 1, 3)
+    emit(NOW_NS - 300_000_000, 2, 4)
+    emit(NOW_NS - 400_000_000, 1, 3)
+    assert fake._follower_state.next_index == 2
+    emit(NOW_NS - 200_000_000, 2, 4, stopped=True)
+    emit(NOW_NS - 300_000_000, 2, 4)
+    assert fake._follower_state is None
+    emit(NOW_NS - 100_000_000, 3, 5)
+    assert fake._follower_state.next_index == 3
+
+
+def test_audit_stage2_supervisor_rejects_old_source_without_refreshing_receipt(tmp_path):
+    from ar_reference_planner.auto_supervisor import ReferencePlannerAutoSupervisor
+    route = load_route(str(route_file(tmp_path)))
+    fake = SimpleNamespace(_follower=None, _follower_received_at=None,
+                           _follower_timeout=2.5, _last_follower_source_ns=None)
+    fake.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=NOW_NS))
+    fake.get_parameter = lambda _name: SimpleNamespace(value='map')
+    def clear(_reason):
+        fake._follower = None
+        fake._follower_received_at = None
+    fake._clear_follower = clear
+    def emit(ns, index, generation):
+        m = state_for(route, index=index, generation=generation)
+        m.header.stamp.sec, m.header.stamp.nanosec = divmod(ns, 1_000_000_000)
+        ReferencePlannerAutoSupervisor._follower_callback(fake, m)
+    emit(NOW_NS - 400_000_000, 1, 3)
+    emit(NOW_NS - 300_000_000, 2, 4)
+    received = fake._follower_received_at
+    emit(NOW_NS - 400_000_000, 1, 3)
+    assert fake._follower.next_index == 2
+    assert fake._follower_received_at == received
+    emit(NOW_NS - 300_000_000, 2, 4)
+    assert fake._follower_received_at == received
+    clear('lost')
+    emit(NOW_NS - 400_000_000, 1, 3)
+    assert fake._follower is None
+    emit(NOW_NS - 100_000_000, 3, 5)
+    assert fake._follower.next_index == 3

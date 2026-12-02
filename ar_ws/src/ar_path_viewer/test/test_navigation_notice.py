@@ -304,3 +304,24 @@ def test_internal_nav2_abort_is_not_large_warning_evidence_and_wrong_wp_rejected
     assert gate.failure_snapshot(MISSION)[1] == 'NAVIGATION FAILED'
     emit(gate, 'controller_server', 'Received a goal, begin computing control effort.', 20, 103.)
     assert gate.failure_snapshot(MISSION) is None
+
+
+def test_audit_skip_survives_only_immediate_successor_and_original_deadline():
+    clock = [0.0]
+    gate = NavigationNoticeGate(clock=lambda: clock[0])
+    emit(gate, NODE, SKIP, 30)
+    token, _ = gate.snapshot(MISSION)
+    successor = (MISSION[0], MISSION[1], MISSION[2] + 1, MISSION[3] + 1, 2)
+    clock[0] = .1
+    assert gate.snapshot(successor)[0] == token
+    gate.mark_drawn(token, 'WP SKIPPED')
+    clock[0] = 3.2
+    assert gate.snapshot(successor) == (None, False)
+
+
+@pytest.mark.parametrize('context', [None, ('b' * 64, 24, 8, 1, 2),
+                                    ('a' * 64, 24, 9, 2, 3)])
+def test_audit_skip_does_not_cross_unverified_or_unrelated_context(context):
+    gate = NavigationNoticeGate()
+    emit(gate, NODE, SKIP, 30)
+    assert gate.snapshot(context) == (None, False)

@@ -43,7 +43,7 @@ def test_missing_and_out_of_order_odom_fail_closed():
     m.observe(0.1, 0, 1.2)
     # Skip a missing 1 second interval rather than invent its path.
     m.observe(10, 0, 2.2)
-    assert abs(m._total - 0.05) < 1e-6
+    assert abs(m._total - 0.10) < 1e-6
 
 
 def test_route_updating_continues_measuring_actual_odom():
@@ -60,3 +60,14 @@ def test_route_updating_continues_measuring_actual_odom():
     meter.set_follower('c' * 64, 30, 8)
     meter.observe(0.36, 0.0, 2.2)
     assert abs(meter.total_m() - 0.33) < 1e-9
+
+
+def test_audit_reordered_odometry_never_rebases_integration():
+    meter = OdomTravelDistanceMeter()
+    meter.set_follower('a' * 64, 30, 1)
+    for stamp, x in ((100., 0.), (100.1, .04), (100.2, .08),
+                     (100.1, .04), (100.3, .12)):
+        meter.observe(x, 0., stamp)
+    assert abs(meter.total_m() - .12) < 1e-9
+    assert meter.diagnostics()['rejected_bad_time'] == 1
+    assert meter.diagnostics()['accepted_steps'] == 3

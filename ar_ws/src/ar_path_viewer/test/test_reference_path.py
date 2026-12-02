@@ -229,3 +229,14 @@ def test_finished_follower_clears_reference_without_index_error():
     assert gate.reason == "invalid_finished_state"
     assert gate.update_follower(follower(generation=8), 100.0)
     assert gate.update_reference(reference(generation=8), 100.0)
+
+
+def test_audit_older_follower_cannot_restore_old_reference():
+    gate = ReferencePathGate()
+    assert gate.update_follower(follower(now=100.0), 100.0)
+    assert gate.update_follower(follower(now=100.5, index=3, generation=8), 100.5)
+    assert not gate.update_follower(follower(now=100.0), 100.6)
+    assert gate.update_reference(reference(now=100.5, index=3, generation=8), 100.6)
+    assert not gate.update_follower(follower(now=100.7, activity=8, allowed=False), 100.7)
+    assert not gate.update_follower(follower(now=100.5, index=3, generation=8), 100.8)
+    assert not gate.update_reference(reference(now=100.5, index=3, generation=8), 100.8)

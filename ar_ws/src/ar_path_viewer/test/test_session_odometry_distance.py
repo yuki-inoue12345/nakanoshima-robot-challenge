@@ -36,7 +36,7 @@ def test_session_out_of_order_and_invalid_input_never_add_motion():
     meter.observe(.04, 0., 1.1)
     meter.observe(math.inf, 0., 1.2)
     meter.observe(.06, 0., 1.2)
-    assert abs(meter.total_m() - .04) < 1e-10
+    assert abs(meter.total_m() - .06) < 1e-10
     assert meter.diagnostics()['rejected_bad_time'] == 1
 
 
@@ -75,3 +75,13 @@ def test_reset_starts_an_independent_route_session():
     meter.observe(10.2, 0.0, 2.2)
     assert abs(meter.total_m() - .2) < 1e-10
     assert meter.frozen_snapshot() is None
+
+
+def test_audit_reordered_odometry_never_rebases_integration():
+    meter = SessionOdomTravelDistanceMeter()
+    for stamp, x in ((100., 0.), (100.1, .04), (100.2, .08),
+                     (100.1, .04), (100.3, .12)):
+        meter.observe(x, 0., stamp)
+    assert abs(meter.total_m() - .12) < 1e-9
+    assert meter.diagnostics()['rejected_bad_time'] == 1
+    assert meter.diagnostics()['accepted_steps'] == 3

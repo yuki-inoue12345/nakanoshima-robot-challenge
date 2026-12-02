@@ -228,6 +228,7 @@ class ReferencePathRequestNode(Node):
         self._active_state_identity = None
         self._active_state_snapshot = None
         self._follower_state = None
+        self._last_follower_source_ns = None
         self._state_identity = None
         self._horizon = None
         self._next_request_at = monotonic()
@@ -291,7 +292,15 @@ class ReferencePathRequestNode(Node):
         except ValueError as error:
             self._make_state_unavailable(f'invalid_follower_state {error}')
             return
+        previous_stamp = getattr(self, '_last_follower_source_ns', None)
+        if previous_stamp is not None and snapshot.stamp_ns < previous_stamp:
+            return  # Never revive a superseded goal or overwrite a newer hold.
         error = self._state_error(snapshot)
+        # A fresh, structurally valid hold/finish must advance the ordering
+        # barrier even though it revokes planning rather than authorizing it.
+        if (not error or error == 'route_finished'
+                or error.startswith('reference_disallowed activity=')):
+            self._last_follower_source_ns = snapshot.stamp_ns
         if error:
             self._make_state_unavailable(error)
             return

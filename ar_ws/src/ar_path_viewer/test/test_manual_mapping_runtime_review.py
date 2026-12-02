@@ -122,7 +122,7 @@ def test_manual_mapping_ignores_person_search_heartbeat_defensively():
         ),
     )
     ArPathViewerNode._on_person_search_active(
-        fake, SimpleNamespace(data=True)
+        fake, SimpleNamespace(data=True), {}
     )
     assert fake._person_search_active is False
     assert fake._person_search_active_received_monotonic == 0.0

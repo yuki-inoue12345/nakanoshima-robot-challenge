@@ -228,3 +228,28 @@ def test_transport_unknown_wait_never_authorizes_failure_stop():
     assert meter.total_m() is None
     gate.update(follower_state(activity=8, allowed=False, stamp=100.4), 100.4, 1)
     assert gate.failure_evidence(100.4)[1] == 'STOPPED'
+
+
+def test_audit_older_follower_cannot_rollback_or_revive_hold():
+    gate = WaypointProgressGate()
+    assert gate.update(follower_state(stamp=100.0), 100.0, 1)
+    assert gate.update(follower_state(stamp=100.5, index=3, generation=5), 100.5, 2)
+    current = gate.current_view
+    assert not gate.update(follower_state(stamp=100.0), 100.6, 3)
+    assert gate.current_view == current
+    assert not gate.update(follower_state(stamp=100.7, activity=8, allowed=False), 100.7, 3)
+    assert not gate.update(follower_state(stamp=100.5), 100.8, 4)
+    assert gate.current_view is None
+    assert gate.navigation_hold_status(100.8) == 'STOPPED'
+    gate.clear('map barrier')
+    assert not gate.update(follower_state(stamp=100.5), 100.9, 4)
+    assert gate.current_view is None
+    assert gate.update(follower_state(stamp=101.0), 101.0, 4)
+
+
+def test_audit_contradictory_activity_not_reported_as_stopped():
+    gate = WaypointProgressGate()
+    assert not gate.update(follower_state(activity=1, allowed=False), 100.0, 1)
+    assert gate.navigation_hold_status(100.1) == 'UNVERIFIED'
+    assert gate.failure_evidence(100.1)[1] == 'UNVERIFIED'
+    assert not gate.authorizes_plan(100.1, 2)

@@ -91,15 +91,17 @@ class OdomTravelDistanceMeter:
                 self._stale_follower_events += 1
                 return
             last = self._last
+            if last is not None and t <= last[0]:
+                # Reject reordered/duplicate positions without moving the
+                # integration baseline backwards or counting a segment twice.
+                self._rejected_bad_time += 1
+                return
             self._last = (t, x, y)
             if last is None:
                 return
             dt = t - last[0]
             step = math.hypot(x - last[1], y - last[2])
             # Disallow clock resets, missing segments, improbable pose jumps.
-            if dt <= 0.0:
-                self._rejected_bad_time += 1
-                return
             if dt > 0.25:
                 self._rejected_gap += 1
                 return
@@ -182,14 +184,16 @@ class SessionOdomTravelDistanceMeter:
             if self._frozen is not None:
                 return
             last = self._last
+            if last is not None and t <= last[0]:
+                # Reject reordered/duplicate positions without moving the
+                # integration baseline backwards or counting a segment twice.
+                self._rejected_bad_time += 1
+                return
             self._last = (t, x, y)
             if last is None:
                 return
             dt = t - last[0]
             step = math.hypot(x - last[1], y - last[2])
-            if dt <= 0.0:
-                self._rejected_bad_time += 1
-                return
             if dt > 0.25:
                 self._rejected_gap += 1
                 return

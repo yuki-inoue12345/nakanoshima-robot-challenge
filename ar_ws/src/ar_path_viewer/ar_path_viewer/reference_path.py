@@ -70,6 +70,7 @@ class ReferencePathGate:
         self._metadata: ReferenceMetadata | None = None
         self._pending_reference: tuple[object, float] | None = None
         self._lock = threading.RLock()
+        self._last_follower_stamp = None
         self.reason = "waiting_for_follower_state"
 
     @staticmethod
@@ -113,6 +114,14 @@ class ReferencePathGate:
 
     def _update_follower_locked(self, message, now_ros_sec: float) -> bool:
         try:
+            incoming_stamp = _stamp_sec(message.header.stamp)
+        except (AttributeError, TypeError, ValueError):
+            incoming_stamp = None
+        if (incoming_stamp is not None and math.isfinite(incoming_stamp)
+                and self._last_follower_stamp is not None
+                and incoming_stamp < self._last_follower_stamp):
+            return False
+        try:
             if int(message.schema_version) != _FOLLOWER_SCHEMA_VERSION:
                 raise ValueError(f"unsupported_follower_schema={message.schema_version}")
             if str(message.header.frame_id) != self.expected_frame:
@@ -122,12 +131,13 @@ class ReferencePathGate:
                 )
             stamp = _stamp_sec(message.header.stamp)
             age = float(now_ros_sec) - stamp
-            if stamp <= 0.0:
+            if not math.isfinite(stamp) or not math.isfinite(age) or stamp <= 0.0:
                 raise ValueError("follower_zero_timestamp")
             if age < -0.5:
                 raise ValueError("follower_future_timestamp")
             if age > self.follower_timeout_sec:
                 raise ValueError(f"follower_state_stale age={age:.3f}s")
+            self._last_follower_stamp = stamp
             if int(message.activity) == _FINISHED_ACTIVITY:
                 count = int(message.waypoint_count)
                 if (count > 0 and int(message.next_waypoint_index) == count

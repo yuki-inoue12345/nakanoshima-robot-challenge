@@ -211,6 +211,7 @@ class ReferencePlannerAutoSupervisor(Node):
         self._process = ReferencePlannerProcess()
         self._follower = None
         self._follower_received_at = None
+        self._last_follower_source_ns = None
         self._waypoint_status = SelectionStatus(
             None, 'waiting_for_follower_waypoint_parameter'
         )
@@ -301,12 +302,24 @@ class ReferencePlannerAutoSupervisor(Node):
         except ValueError as error:
             self._clear_follower(f'invalid_follower_state {error}')
             return
+        previous_stamp = getattr(self, '_last_follower_source_ns', None)
+        if previous_stamp is not None and snapshot.stamp_ns < previous_stamp:
+            return  # A delayed heartbeat must not change route or refresh age.
+        now_ns = self.get_clock().now().nanoseconds
+        age_ns = now_ns - snapshot.stamp_ns
+        if (snapshot.frame_id != str(self.get_parameter('map_frame').value)
+                or snapshot.stamp_ns <= 0 or age_ns < -500_000_000
+                or age_ns > int(self._follower_timeout * 1e9)):
+            self._clear_follower('follower_source_time_or_frame_invalid')
+            return
+        self._last_follower_source_ns = snapshot.stamp_ns
         changed = self._follower is None or (
             snapshot.route_sha256 != self._follower.route_sha256
             or snapshot.waypoint_count != self._follower.waypoint_count
         )
         self._follower = snapshot
-        self._follower_received_at = monotonic()
+        if previous_stamp != snapshot.stamp_ns or self._follower_received_at is None:
+            self._follower_received_at = monotonic()
         if changed:
             self._waypoint_status = SelectionStatus(
                 None, 'waiting_for_follower_waypoint_parameter'
