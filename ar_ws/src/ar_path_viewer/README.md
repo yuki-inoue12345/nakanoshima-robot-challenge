@@ -735,8 +735,17 @@ diff -u -- "$BACKUP" "$NUC_CONFIG" || true
 ## 完走結果と実測走行距離
 
 旧Follower互換時の`ROUTE COMPLETE`は、同じ最終Goal UUIDについてNav2の
-`SUCCEEDED`、`[WP:N] reached by Nav2`、`All waypoints completed`が順番どおり
-短時間に成立した場合だけBridgeが配信します。単なる`STOPPED`、キャンセル、ABORT、
-途中Waypoint、別Goalの古いstatusでは成立しません。Viewerは完走時の
+通常到達では`SUCCEEDED`、`[WP:N] reached by Nav2`、
+`All waypoints completed`が順番どおり
+短時間に成立した場合だけBridgeが配信します。最終Waypointの待機・人物探索などで
+Followerが距離閾値到達を使う場合は、同じ最終Goalについて
+`[WP:N] threshold reached`、Nav2の`CANCELED`、後処理後の
+`All waypoints completed`の3事実を要求します。単なる閾値到達、`STOPPED`、手動cancel、
+ABORT、途中Waypoint、最終Waypointのskip、別Goalの古いstatusでは成立しません。
+rosoutの発行時刻が現在Goal開始または最終到達より古いログも採用せず、後処理中の
+人物探索fault・map切替失敗・skipや、CANCELED後の矛盾するSUCCEEDEDを観測した場合は
+保持中の完走証拠を破棄します。Follower内部はcancel応答後の任意のNav2終端statusを
+処理できますが、ARの距離閾値契約は誤完走防止のためCANCELEDだけを採用します。
+Viewerは完走時の
 `/odom/filtered` XY積算値をその瞬間に固定し、次の検証済み走行まで結果画面を保持します。
 欠測・時刻飛びがあれば「観測下限」、有効な増分が不足すれば「計測不可」と表示します。

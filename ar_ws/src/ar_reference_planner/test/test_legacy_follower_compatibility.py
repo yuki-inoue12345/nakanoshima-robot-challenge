@@ -402,14 +402,66 @@ def test_terminal_follower_log_publishes_completion_without_timer_delay(tmp_path
         _log_reason=reasons.append,
     )
     first = Log(name='koko_waypoint_follower')
+    first.stamp = Time(sec=30, nanosec=10_000_000)
     first.msg = f'[WP:{route.waypoints[-1].number}] reached by Nav2'
     second = Log(name='koko_waypoint_follower')
+    second.stamp = Time(sec=30, nanosec=20_000_000)
     second.msg = 'All waypoints completed'
 
     LegacyFollowerBridge._on_follower_log(fake, first)
     assert published == []
     LegacyFollowerBridge._on_follower_log(fake, second)
     assert published[-1].activity == WaypointFollowerState.ACTIVITY_FINISHED
+    assert reasons[-1] == 'legacy_route_completion_verified'
+
+
+def test_threshold_cancel_terminal_log_publishes_finished_state(tmp_path):
+    """Bridge supports the Follower's confirmed threshold-arrival contract."""
+    route = _route(tmp_path)
+    published = []
+    reasons = []
+    gate = LegacyCompletionGate('koko_waypoint_follower', 2.0, 120.0)
+    goal_uuid = '02' * 16
+    gate.bind_final_goal(
+        route_sha256=route.sha256,
+        goal_generation=9,
+        goal_uuid=goal_uuid,
+        final_index=len(route.waypoints) - 1,
+        final_number=route.waypoints[-1].number,
+        waypoint_count=len(route.waypoints),
+    )
+
+    class ClockValue:
+        @staticmethod
+        def to_msg():
+            return Time(sec=31, nanosec=0)
+
+    fake = SimpleNamespace(
+        _completion_gate=gate,
+        _publisher=SimpleNamespace(publish=published.append),
+        _route=route,
+        _map_frame='map',
+        _navigation_mode='to_pose',
+        get_clock=lambda: SimpleNamespace(now=lambda: ClockValue()),
+        _log_reason=reasons.append,
+    )
+    threshold = Log(name='koko_waypoint_follower')
+    threshold.stamp = Time(sec=31, nanosec=10_000_000)
+    threshold.msg = (
+        f'[WP:{route.waypoints[-1].number}] threshold reached at 0.33 m'
+    )
+    terminal = Log(name='koko_waypoint_follower')
+    terminal.stamp = Time(sec=31, nanosec=20_000_000)
+    terminal.msg = 'All waypoints completed'
+
+    LegacyFollowerBridge._on_follower_log(fake, threshold)
+    gate.observe_status(goal_uuid, GoalStatus.STATUS_CANCELED, monotonic())
+    assert published == []
+    LegacyFollowerBridge._on_follower_log(fake, terminal)
+
+    assert published[-1].activity == WaypointFollowerState.ACTIVITY_FINISHED
+    assert published[-1].goal_generation == 9
+    assert published[-1].next_waypoint_index == len(route.waypoints)
     assert reasons[-1] == 'legacy_route_completion_verified'
 
 

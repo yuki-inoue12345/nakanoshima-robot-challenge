@@ -56,6 +56,19 @@ def _goal_uuid(goal_info) -> str:
     return values.hex()
 
 
+def _ros_stamp_seconds(stamp) -> float | None:
+    """Return a valid ROS source timestamp, excluding the unknown zero stamp."""
+    try:
+        sec = int(stamp.sec)
+        nanosec = int(stamp.nanosec)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if sec < 0 or not 0 <= nanosec < 1_000_000_000:
+        return None
+    value = float(sec) + float(nanosec) * 1e-9
+    return value if value > 0.0 and math.isfinite(value) else None
+
+
 class LegacyFollowerBridge(Node):
     """Convert only independently verifiable legacy observations to state."""
 
@@ -72,6 +85,7 @@ class LegacyFollowerBridge(Node):
             'endpoint_tolerance_m': 0.40,
             'endpoint_separation_m': 0.20,
             'completion_evidence_window_sec': 2.0,
+            'completion_followup_window_sec': 120.0,
             'follower_log_node_name': 'koko_waypoint_follower',
         }
         for name, value in defaults.items():
@@ -101,6 +115,7 @@ class LegacyFollowerBridge(Node):
         self._active_goals = {'to_pose': (), 'through_poses': ()}
         self._status_received_at = {'to_pose': None, 'through_poses': None}
         self._last_goal_statuses = {'to_pose': {}, 'through_poses': {}}
+        self._goal_start_stamps = {'to_pose': {}, 'through_poses': {}}
         self._goal_uuid = None
         self._goal_generation = 0
         self._plan_sequence = 0
@@ -114,6 +129,7 @@ class LegacyFollowerBridge(Node):
         self._completion_gate = LegacyCompletionGate(
             str(self.get_parameter('follower_log_node_name').value),
             float(self.get_parameter('completion_evidence_window_sec').value),
+            float(self.get_parameter('completion_followup_window_sec').value),
         )
 
         self.create_subscription(
@@ -161,6 +177,7 @@ class LegacyFollowerBridge(Node):
             'plan_timeout_sec',
             'endpoint_tolerance_m',
             'completion_evidence_window_sec',
+            'completion_followup_window_sec',
         ):
             value = float(self.get_parameter(name).value)
             if not math.isfinite(value) or value <= 0.0:
@@ -169,6 +186,13 @@ class LegacyFollowerBridge(Node):
         if not math.isfinite(separation) or separation < 0.0:
             raise ValueError(
                 'endpoint_separation_m must be finite and non-negative'
+            )
+        if float(self.get_parameter('completion_followup_window_sec').value) < float(
+            self.get_parameter('completion_evidence_window_sec').value
+        ):
+            raise ValueError(
+                'completion_followup_window_sec must not be shorter than '
+                'completion_evidence_window_sec'
             )
 
     def _state_qos(self) -> QoSProfile:
@@ -376,6 +400,12 @@ class LegacyFollowerBridge(Node):
                 completion_gate.observe_status(
                     _goal_uuid(item.goal_info), int(item.status), now,
                 )
+        if not hasattr(self, '_goal_start_stamps'):
+            self._goal_start_stamps = {'to_pose': {}, 'through_poses': {}}
+        self._goal_start_stamps[mode] = {
+            _goal_uuid(item.goal_info): _ros_stamp_seconds(item.goal_info.stamp)
+            for item in message.status_list
+        }
         active = tuple(
             sorted(
                 _goal_uuid(item.goal_info)
@@ -459,7 +489,16 @@ class LegacyFollowerBridge(Node):
         if gate is None:
             return
         now = monotonic()
-        gate.observe_log(message.name, message.msg, now)
+        source_stamp = _ros_stamp_seconds(message.stamp)
+        gate.observe_log(
+            message.name,
+            message.msg,
+            now,
+            # An unavailable source stamp must not be silently relabeled with
+            # receipt time: that could join a delayed old terminal line to a
+            # current threshold/cancel pair.
+            source_stamp=(float('nan') if source_stamp is None else source_stamp),
+        )
         # Do not wait up to one 200 ms bridge timer period after the explicit
         # terminal log. Publish the immutable result at the callback that
         # completed the evidence set; subsequent timer heartbeats are harmless.
@@ -642,6 +681,11 @@ class LegacyFollowerBridge(Node):
                     final_index=progress.next_index,
                     final_number=self._route.waypoints[progress.next_index].number,
                     waypoint_count=len(self._route.waypoints),
+                    goal_started_stamp=getattr(
+                        self, '_goal_start_stamps', {}
+                    ).get(
+                        self._navigation_mode, {}
+                    ).get(self._goal_uuid),
                 )
             self._publish_state(
                 progress,
