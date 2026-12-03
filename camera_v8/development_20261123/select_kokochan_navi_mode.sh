@@ -51,7 +51,13 @@ case "$MODE" in
   autonomous|manual_mapping) ;;
   *) echo "Unsupported mode: $MODE" >&2; exit 2 ;;
 esac
+if [[ "$MODE" == "autonomous" ]]; then
+  export KOKO_NAVI_CAMERA_TRANSPORT="${KOKO_NAVI_CAMERA_TRANSPORT:-shm}"
+else
+  export KOKO_NAVI_CAMERA_TRANSPORT="${KOKO_NAVI_CAMERA_TRANSPORT:-ros}"
+fi
 if [[ "$DRY_RUN" == 1 ]]; then
+  printf 'CAMERA_TRANSPORT=%s\n' "$KOKO_NAVI_CAMERA_TRANSPORT"
   printf 'MODE=%s\nWRAPPER=%s\nLAUNCHER2_DEPENDENCY=none_for_mode_selection\nCAMERA_OWNER=existing_v8_wrapper\n' "$MODE" "$WRAPPER"
   exit 0
 fi
