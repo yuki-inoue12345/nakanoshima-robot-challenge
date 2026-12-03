@@ -5,6 +5,7 @@ This is a separate process, NOT part of the AR viewer.  It never publishes
 navigation commands or modifies Nav2, Renya Launcher2, or the Follower.
 """
 import argparse
+import os
 import time
 
 from v8_parent_death_guard import arm_parent_death_guard
@@ -19,6 +20,7 @@ from rclpy.qos import (
 from sensor_msgs.msg import Image
 
 from ar_path_viewer.latest_image_source import LatestImageSource
+from ar_path_viewer.shared_image_source import ENV_PATH, SharedFrameWriter
 from ar_path_viewer.pipeline_metrics import (
     ProcessResourceSampler, StageMetrics, metric_ms,
 )
@@ -49,8 +51,20 @@ class SharedCameraSource(Node):
         )
         self._ar_pub = self.create_publisher(
             Image, '/koko/c920/raw_image', qos)
-        self._source = LatestImageSource(V4L2TimestampCameraSource(
-            device, self._width, self._height, fps=self._fps))
+        shared_path = os.environ.get(ENV_PATH, '')
+        self._shared_writer = (
+            SharedFrameWriter(shared_path, self._width, self._height)
+            if shared_path else None
+        )
+        try:
+            self._source = LatestImageSource(V4L2TimestampCameraSource(
+                device, self._width, self._height, fps=self._fps))
+        except BaseException:
+            if self._shared_writer is not None:
+                self._shared_writer.close()
+            raise
+        self.get_logger().info(
+            'camera_transport=' + ('shared_memory+ros' if shared_path else 'ros'))
         self._timer = self.create_timer(1.0 / self._fps, self._tick)
         self.get_logger().info(
             'C920 owner ready: AR receives ROS; V8 receives on arrival only')
@@ -128,6 +142,23 @@ class SharedCameraSource(Node):
         self._pipeline_metrics.observe(
             'ar_publish_sec', time.perf_counter() - publish_started)
         self._pipeline_metrics.count('ar_published')
+        # Same verified capture, original stamp, independent unmodified ROS feed.
+        # A contended or failed shared write never blocks V8 or the ROS feed.
+        shared_writer = getattr(self, '_shared_writer', None)
+        if shared_writer is not None:
+            shared_started = time.perf_counter()
+            try:
+                shared_writer.write(
+                    np.ascontiguousarray(frame), ros_stamp_ns,
+                    source_kind == 'v4l2_monotonic_soe',
+                )
+            except Exception as exc:
+                shared_writer.errors += 1
+                if shared_writer.errors == 1:
+                    self.get_logger().warning(
+                        f'shared_camera_write_failed={type(exc).__name__}')
+            self._pipeline_metrics.observe(
+                'shared_write_sec', time.perf_counter() - shared_started)
         # Search stream is the UNANNOTATED original and remains disabled
         # except when /person_area_arrived has activated the sibling node.
         share_started = time.perf_counter()
@@ -191,7 +222,11 @@ class SharedCameraSource(Node):
             f"v8_share_ms_p95={metric_ms(data, 'v8_share_sec'):.3f} "
             f"tick_ms_p95={metric_ms(data, 'owner_tick_sec'):.3f} "
             f"cpu_pct={resources['cpu_pct']:.1f} rss_mib={resources['rss_mib']:.1f} "
-            f"threads={resources['threads']}"
+            f"threads={resources['threads']} "
+            f"shm_written_total={getattr(getattr(self, '_shared_writer', None), 'written', 0)} "
+            f"shm_lock_skips_total={getattr(getattr(self, '_shared_writer', None), 'lock_skips', 0)} "
+            f"shm_errors_total={getattr(getattr(self, '_shared_writer', None), 'errors', 0)} "
+            f"shm_write_ms_p95={metric_ms(data, 'shared_write_sec'):.3f}"
         )
 
     @property
@@ -199,7 +234,11 @@ class SharedCameraSource(Node):
         return self._share
 
     def close_source(self):
-        self._source.close()
+        try:
+            self._source.close()
+        finally:
+            if self._shared_writer is not None:
+                self._shared_writer.close()
 
 
 def main():

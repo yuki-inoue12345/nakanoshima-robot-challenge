@@ -1,6 +1,7 @@
 """ROS 2 viewer node. This node creates subscriptions only, never publishers."""
 
 import math
+import os
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -77,6 +78,7 @@ from .image_source import SimulationSource, make_image_source
 from .guidance_stability import GuidanceStabilityGate
 from .latest_image_source import LatestImageSource
 from .ros_image_source import RosLatestImageSource
+from .shared_image_source import ENV_PATH, SharedLatestImageSource
 from .log_gui import LogGui
 from .localization_loss import LocalizationLossGate
 from .localization_monitor import (
@@ -759,11 +761,20 @@ class ArPathViewerNode(Node):
         try:
             self._image_input_kind = self._str("image_input_type").strip().lower()
             if self._image_input_kind == "ros_image":
-                self._image_source = RosLatestImageSource(
-                    self, self._str("image_input_uri"),
-                    self._intrinsics.width, self._intrinsics.height,
-                    metrics_enabled=self._bool("diagnostic_logging"),
-                )
+                shared_path = os.environ.get(ENV_PATH, '')
+                if shared_path and self._str("image_input_uri") == '/koko/c920/raw_image':
+                    self._image_source = SharedLatestImageSource(
+                        self, shared_path,
+                        self._intrinsics.width, self._intrinsics.height,
+                        metrics_enabled=self._bool("diagnostic_logging"),
+                    )
+                    self._log_info("camera_transport=shared_memory; legacy ros_callback metrics describe shared reads")
+                else:
+                    self._image_source = RosLatestImageSource(
+                        self, self._str("image_input_uri"),
+                        self._intrinsics.width, self._intrinsics.height,
+                        metrics_enabled=self._bool("diagnostic_logging"),
+                    )
             else:
                 self._image_source = make_image_source(
                     self._image_input_kind, self._str("image_input_uri"),

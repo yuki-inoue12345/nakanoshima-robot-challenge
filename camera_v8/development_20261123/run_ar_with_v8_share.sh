@@ -87,20 +87,37 @@ if ! "$CAMERA_PYTHON" -c 'import cv2, numpy, rclpy; from ar_path_viewer.latest_i
     echo "Camera V8 Python dependencies unavailable" >&2
     exit 2
 fi
-"$CAMERA_PYTHON" -u "$HERE/v8_camera_source.py" --device "$DEVICE" --fps "$KOKO_NAVI_FPS" \
-    --expected-parent-pid "$$" \
-    >"$OWNER_LOG" 2>&1 &
-OWNER_PID=$!
+# Keep manual mapping unchanged by default. Autonomous shared transport
+# is explicit and can be disabled for an entire new session with =ros.
+TRANSPORT="${KOKO_NAVI_CAMERA_TRANSPORT:-ros}"
+SHM_DIR=''
+OWNER_PID=''
 cleanup() {
-    if kill -0 "$OWNER_PID" 2>/dev/null; then
+    if [[ -n "$OWNER_PID" ]] && kill -0 "$OWNER_PID" 2>/dev/null; then
         kill "$OWNER_PID" 2>/dev/null || true
         wait "$OWNER_PID" 2>/dev/null || true
     fi
+    if [[ -n "$SHM_DIR" ]]; then rm -rf -- "$SHM_DIR"; fi
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+unset KOKO_NAVI_SHM_FRAME_FILE
+case "$TRANSPORT" in
+    shm)
+        SHM_DIR=$(mktemp -d /dev/shm/koko_navi_camera.XXXXXXXX)
+        export KOKO_NAVI_SHM_FRAME_FILE="$SHM_DIR/frame.bin"
+        (umask 077; truncate -s $((64+640*480*3)) "$KOKO_NAVI_SHM_FRAME_FILE")
+        ;;
+    ros) ;;
+    *) echo "Invalid camera transport: $TRANSPORT" >&2; exit 2 ;;
+esac
+echo "AR camera transport: $TRANSPORT (ROS compatibility feed retained)"
+"$CAMERA_PYTHON" -u "$HERE/v8_camera_source.py" --device "$DEVICE" --fps "$KOKO_NAVI_FPS" \
+    --expected-parent-pid "$$" \
+    >"$OWNER_LOG" 2>&1 &
+OWNER_PID=$!
 ready=0
 for _ in $(seq 1 50); do
     if ! kill -0 "$OWNER_PID" 2>/dev/null; then break; fi
