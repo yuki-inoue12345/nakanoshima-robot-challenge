@@ -583,6 +583,120 @@ def test_legacy_follower_parameters_load_exact_route_without_manual_selection(
     assert events[2][1].startswith('legacy_follower_verified route=')
 
 
+def test_verified_arrival_commit_switches_legacy_route_without_public_param(
+    tmp_path, monkeypatch,
+):
+    base_dir = tmp_path / 'base'
+    arrival_dir = tmp_path / 'arrival'
+    base_dir.mkdir()
+    arrival_dir.mkdir()
+    base = _route(base_dir)
+    arrival = _route(arrival_dir, [
+        (1, 20.0, 0.0, {}), (2, 22.0, 0.0, {}),
+    ])
+    arrival_map = tmp_path / 'arrival_map.yaml'
+    arrival_map.write_text('image: arrival.pgm\n', encoding='utf-8')
+    names = (
+        'waypoint_file', 'navigation_mode', 'map_frame',
+        'elevator_arrival_map_file', 'elevator_arrival_waypoint_file',
+    )
+    values = [ParameterValue(
+        type=ParameterType.PARAMETER_STRING, string_value=value,
+    ) for value in (
+        str(base.path), 'to_pose', 'map', str(arrival_map), str(arrival.path),
+    )]
+
+    class Future:
+        @staticmethod
+        def result():
+            return SimpleNamespace(values=values)
+
+    now = [100.0]
+    resets = []
+    fake = SimpleNamespace(
+        _parameter_future=Future(), _follower_parameters_available=False,
+        _legacy_verified=False, _modern_follower=False, _route=None,
+        _base_route=None, _arrival_selected=False,
+        _navigation_mode=None, _map_frame='map',
+        _ensure_publisher=lambda: None,
+        _reset_goal_binding=resets.append,
+        _log_reason=lambda reason: None,
+        _log_info=lambda message: None,
+        _completion_gate=SimpleNamespace(observe_log=lambda *a, **kw: None),
+        _follower_log_node_name='koko_waypoint_follower',
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(
+            nanoseconds=int(now[0] * 1e9))),
+    )
+    fake._select_arrival_route = lambda stamp: (
+        LegacyFollowerBridge._select_arrival_route(fake, stamp)
+    )
+    monkeypatch.setattr(LegacyFollowerBridge, '_publish_completion_if_verified',
+                        lambda self, now: False)
+
+    def load():
+        fake._parameter_future = Future()
+        LegacyFollowerBridge._on_parameters(fake, fake._parameter_future, names)
+
+    def emit(text, stamp, level=20, node='koko_waypoint_follower'):
+        message = Log(name=node, level=level, msg=text)
+        message.stamp = Time(sec=int(stamp), nanosec=0)
+        LegacyFollowerBridge._on_follower_log(fake, message)
+
+    ready = legacy_follower_bridge._ARRIVAL_READY_LOG
+    start = f'[WP:{base.waypoints[-1].number}] waiting for elevator cycle'
+    load()
+    assert fake._route.sha256 == base.sha256
+    emit(ready, 98)  # stale
+    emit(ready, 100, node='other')
+    emit(ready, 100, level=30)
+    emit(ready, 100)  # fresh but no bound handoff
+    assert fake._route.sha256 == base.sha256
+    now[0] = 101
+    emit(start, 101)
+    assert fake._arrival_start is not None
+    now[0] = 210  # real recorded wait was about 109 s; no timeout guess
+    emit(ready, 210)
+    assert fake._route.sha256 == arrival.sha256
+    assert fake._arrival_map_path == arrival_map
+    assert resets == ['legacy_follower_configuration_changed',
+                      'legacy_elevator_arrival_route_verified']
+    emit(ready, 210)  # duplicate must not reset goal or renew commitment
+    assert len(resets) == 2
+    load()  # same parameter snapshot retains the verified arrival route
+    assert fake._route.sha256 == arrival.sha256
+    assert fake._legacy_verified
+
+    # A different optional route cannot inherit a prior commitment.
+    changed_dir = tmp_path / 'changed'
+    changed_dir.mkdir()
+    changed = _route(changed_dir, [
+        (1, 40.0, 0.0, {}), (2, 42.0, 0.0, {}),
+    ])
+    values[-1].string_value = str(changed.path)
+    load()
+    assert not fake._legacy_verified
+    assert fake._route.sha256 == arrival.sha256
+
+    # Fresh explicit route load invalidates the old handoff. Delayed old
+    # success cannot adopt the new optional parameter values.
+    now[0] = 211
+    emit(f'Loaded {len(base.waypoints)} waypoints from {base.path}', 211)
+    emit(ready, 210)
+    load()
+    assert not fake._arrival_selected
+    assert fake._route.sha256 == base.sha256
+    # A parameter change between the start and the commit revokes the start.
+    now[0] = 212
+    emit(start, 212)
+    assert fake._arrival_start is not None
+    values[-1].string_value = str(arrival.path)
+    load()
+    assert fake._arrival_start is None
+    now[0] = 213
+    emit(ready, 213)
+    assert fake._route.sha256 == base.sha256
+
+
 def test_parameter_service_loss_republishes_disallowed_wait():
     progress = SimpleNamespace(next_index=1, safe_end_index=2)
     published = []
@@ -819,7 +933,11 @@ def test_scoped_follower_list_service_skips_unrelated_parameter_services():
     )
     LegacyFollowerBridge._query_parameters(fake, 10.0)
     assert len(requests) == 1
-    assert requests[0].prefixes == ['reference_state_topic']
+    assert requests[0].prefixes == [
+        'reference_state_topic',
+        'elevator_arrival_map_file',
+        'elevator_arrival_waypoint_file',
+    ]
     assert requests[0].depth == 1
     assert fake._parameter_future is future
 

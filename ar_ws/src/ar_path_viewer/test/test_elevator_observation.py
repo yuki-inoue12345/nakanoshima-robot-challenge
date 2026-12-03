@@ -77,6 +77,26 @@ def test_active_requires_two_consecutive_samples(phase):
     assert gate.snapshot(101.) == 'ELEVATOR ACTIVE'
 
 
+@pytest.mark.parametrize(('phase', 'expected'), [
+    ('WAIT_START', 'エレベーター前待機中'),
+    ('WAIT_CLOSE', 'エレベーター内待機中'),
+    ('ARRIVAL_MAP_SWITCH', 'マップ切り替え中'),
+    ('ENTERING', None),
+])
+def test_stop_reason_uses_only_explicit_fresh_phase(phase, expected):
+    clock = [0.]
+    gate = ElevatorObservation(clock=lambda: clock[0])
+    confirm(gate, state(
+        phase=phase,
+        waypoint_cycle_armed=phase == 'WAIT_START',
+        enabled=phase != 'WAIT_START',
+        auto_start_consumed=phase != 'WAIT_START',
+    ))
+    assert gate.stop_reason(101.) == expected
+    clock[0] = 3.1
+    assert gate.stop_reason(104.1) is None
+
+
 @pytest.mark.parametrize('changes', [
     dict(waypoint_cycle_id=None), dict(waypoint_cycle_armed=False),
     dict(finished=True), dict(shutdown_requested=True),

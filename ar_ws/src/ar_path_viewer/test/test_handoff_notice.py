@@ -46,11 +46,16 @@ def test_map_target_mismatch_and_new_task_clear_old_notice():
 
 
 def test_floor_completion_is_not_same_map_exit_or_raw_json():
-    gate = HandoffNoticeGate()
+    now = [0.]
+    gate = HandoffNoticeGate(clock=lambda: now[0])
     emit(gate, 'Elevator exit completed; continuing waypoints')
     emit(gate, '{"phase":"FINISHED","map_switched":true}')
     assert gate.snapshot() is None
     emit(gate, FLOOR_READY)
+    first = gate.snapshot()
+    assert first[1] == 'MAP SWITCH COMPLETE'
+    gate.mark_drawn(first, first[1])
+    now[0] = 2.
     assert gate.snapshot()[1] == 'ELEVATOR COMPLETE'
 
 
@@ -138,3 +143,31 @@ def test_unbound_or_wrong_waypoint_handoff_cannot_trigger_large_warning():
     now[0] = 2.0
     assert gate.snapshot() is None
     assert gate.failure_snapshot(context) is None
+
+
+
+def test_queued_elevator_completion_cannot_revive_after_gui_outage():
+    now = [0.0]
+    gate = HandoffNoticeGate(clock=lambda: now[0])
+    emit(gate, FLOOR_READY)
+    first = gate.snapshot()
+    gate.mark_drawn(first, first[1])
+    now[0] = 20.0
+    assert gate.snapshot() is None
+    assert gate.snapshot() is None
+
+
+def test_queued_elevator_completion_keeps_two_second_normal_hold():
+    now = [0.0]
+    gate = HandoffNoticeGate(clock=lambda: now[0])
+    emit(gate, FLOOR_READY)
+    first = gate.snapshot()
+    gate.mark_drawn(first, first[1])
+    now[0] = 2.0
+    second = gate.snapshot()
+    assert second[1] == 'ELEVATOR COMPLETE'
+    gate.mark_drawn(second, second[1])
+    now[0] = 3.99
+    assert gate.snapshot() == second
+    now[0] = 4.0
+    assert gate.snapshot() is None

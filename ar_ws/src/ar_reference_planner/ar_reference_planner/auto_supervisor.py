@@ -19,7 +19,7 @@ from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import OccupancyGrid
 from nav_msgs.msg import Path
 from rcl_interfaces.msg import ParameterType
-from rcl_interfaces.srv import GetParameters
+from rcl_interfaces.srv import GetParameters, ListParameters
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -31,15 +31,24 @@ from robotbase_waypoint_interfaces.msg import (
 )
 
 from .follower_state import FollowerSnapshot, validate_snapshot
+from .keepout_config import resolve_keepout_selection
 from .live_map_monitor import LiveMapMonitor
 from .process_group import ReferencePlannerProcess
 from .runtime_selection import (
     default_launcher_map_state_path,
     LauncherMapStateReader,
+    MapSelection,
     resolve_follower_waypoint,
     runtime_transition,
     RuntimeSelection,
     SelectionStatus,
+    WaypointSelection,
+)
+
+
+_BASE_PARAMETER_NAMES = ('waypoint_file',)
+_ARRIVAL_PARAMETER_NAMES = (
+    'elevator_arrival_map_file', 'elevator_arrival_waypoint_file',
 )
 
 
@@ -160,7 +169,11 @@ class ReferencePlannerAutoSupervisor(Node):
         self._parameter_client = AsyncParameterClient(
             self, self._follower_node_name
         )
-        # Only a read-only GetParameters service is required here.
+        # Only read-only parameter services are required here.
+        self._parameter_list_service = self.create_client(
+            ListParameters,
+            self._follower_node_name.rstrip('/') + '/list_parameters',
+        )
         self._parameter_get_service = self.create_client(
             GetParameters,
             self._follower_node_name.rstrip('/') + '/get_parameters',
@@ -217,6 +230,8 @@ class ReferencePlannerAutoSupervisor(Node):
         )
         self._parameter_future = None
         self._parameter_identity = None
+        self._parameter_request_names = _BASE_PARAMETER_NAMES
+        self._map_override_status = None
         self._next_parameter_query_at = monotonic()
         self._next_process_retry_at = monotonic()
         self._planner_started_at = None
@@ -325,6 +340,10 @@ class ReferencePlannerAutoSupervisor(Node):
                 None, 'waiting_for_follower_waypoint_parameter'
             )
             self._parameter_identity = None
+            # Do not let an old route's in-flight read delay the new route.
+            self._parameter_future = None
+            self._parameter_future_started_at = None
+            self._map_override_status = None
             self._next_parameter_query_at = monotonic()
 
     def _clear_follower(self, reason: str) -> None:
@@ -332,6 +351,9 @@ class ReferencePlannerAutoSupervisor(Node):
         self._follower_received_at = None
         self._waypoint_status = SelectionStatus(None, reason)
         self._parameter_identity = None
+        self._parameter_future = None
+        self._parameter_future_started_at = None
+        self._map_override_status = None
         # A missing or malformed heartbeat does not prove that a route
         # belongs to a new map. Keep an existing map/route barrier across
         # Follower outages; the verified selection guard alone releases it.
@@ -351,6 +373,65 @@ class ReferencePlannerAutoSupervisor(Node):
             )
         if now < self._next_parameter_query_at:
             return
+        identity = (
+            self._follower.route_sha256,
+            self._follower.waypoint_count,
+        )
+        list_service = getattr(self, '_parameter_list_service', None)
+        if list_service is not None:
+            if not list_service.service_is_ready():
+                self._next_parameter_query_at = now + self._parameter_retry
+                self._waypoint_status = SelectionStatus(
+                    None, 'follower_parameter_list_service_unavailable'
+                )
+                return
+            request = ListParameters.Request()
+            request.prefixes = list(_ARRIVAL_PARAMETER_NAMES)
+            request.depth = 1
+            future = list_service.call_async(request)
+            self._parameter_future = future
+            self._parameter_future_started_at = now
+            self._parameter_identity = identity
+            future.add_done_callback(
+                lambda completed, expected=identity:
+                self._parameter_list_result(completed, expected)
+            )
+            return
+        ReferencePlannerAutoSupervisor._start_parameter_get(
+            self, identity, _BASE_PARAMETER_NAMES
+        )
+
+    def _parameter_list_result(self, future, expected_identity: tuple) -> None:
+        """Discover optional arrival parameters before one atomic read."""
+        if future is not self._parameter_future:
+            return
+        self._parameter_future = None
+        follower = self._follower
+        current_identity = None if follower is None else (
+            follower.route_sha256, follower.waypoint_count,
+        )
+        if current_identity != expected_identity:
+            return
+        try:
+            names = tuple(str(name) for name in future.result().result.names)
+        except Exception as error:  # noqa: BLE001 - ROS service transport
+            self._waypoint_status = SelectionStatus(
+                None, f'follower_parameter_list_failed {error}'
+            )
+            self._next_parameter_query_at = monotonic() + self._parameter_retry
+            return
+        requested = list(_BASE_PARAMETER_NAMES)
+        requested.extend(
+            name for name in _ARRIVAL_PARAMETER_NAMES if name in names
+        )
+        ReferencePlannerAutoSupervisor._start_parameter_get(
+            self, expected_identity, tuple(requested)
+        )
+
+    def _start_parameter_get(
+        self, expected_identity: tuple, requested_names: tuple
+    ) -> None:
+        """Start one bounded read of the exact discovered parameter set."""
         get_service = getattr(self, '_parameter_get_service', None)
         ready = (
             get_service.service_is_ready()
@@ -358,33 +439,36 @@ class ReferencePlannerAutoSupervisor(Node):
             else self._parameter_client.services_are_ready()
         )
         if not ready:
-            self._next_parameter_query_at = now + self._parameter_retry
+            self._next_parameter_query_at = monotonic() + self._parameter_retry
             self._waypoint_status = SelectionStatus(
                 None, 'follower_parameter_get_service_unavailable'
             )
             return
-        identity = (
-            self._follower.route_sha256,
-            self._follower.waypoint_count,
-        )
         if get_service is None:
-            future = self._parameter_client.get_parameters(['waypoint_file'])
+            future = self._parameter_client.get_parameters(list(requested_names))
         else:
             request = GetParameters.Request()
-            request.names = ['waypoint_file']
+            request.names = list(requested_names)
             future = get_service.call_async(request)
         self._parameter_future = future
-        self._parameter_future_started_at = now
-        self._parameter_identity = identity
+        self._parameter_future_started_at = monotonic()
+        self._parameter_identity = expected_identity
+        self._parameter_request_names = requested_names
         future.add_done_callback(
-            lambda completed, expected=identity: self._parameter_result(
-                completed, expected
-            )
+            lambda completed, expected=expected_identity:
+            self._parameter_result(completed, expected)
         )
 
-    def _parameter_result(self, future, expected_identity: tuple) -> None:
+    def _parameter_result(
+        self, future, expected_identity: tuple,
+        requested_names=None,
+    ) -> None:
         if future is not self._parameter_future:
             return  # Timed-out, superseded response: do not revive stale route.
+        if requested_names is None:
+            requested_names = getattr(
+                self, '_parameter_request_names', _BASE_PARAMETER_NAMES
+            )
         self._parameter_future = None
         self._next_parameter_query_at = monotonic() + self._parameter_retry
         follower = self._follower
@@ -402,17 +486,71 @@ class ReferencePlannerAutoSupervisor(Node):
                 None, f'follower_parameter_query_failed {error}'
             )
             return
-        if len(values) != 1 or values[0].type != ParameterType.PARAMETER_STRING:
+        if (len(values) != len(requested_names)
+                or not values
+                or values[0].type != ParameterType.PARAMETER_STRING):
             self._waypoint_status = SelectionStatus(
                 None, 'follower_waypoint_parameter_not_string'
             )
             return
-        self._waypoint_status = resolve_follower_waypoint(
-            values[0].string_value, follower
+        parameters = dict(zip(requested_names, values))
+        normal = resolve_follower_waypoint(
+            parameters['waypoint_file'].string_value, follower
+        )
+        self._map_override_status = None
+        if normal.valid:
+            self._waypoint_status = normal
+            return
+        arrival_map = parameters.get('elevator_arrival_map_file')
+        arrival_route = parameters.get('elevator_arrival_waypoint_file')
+        if (
+            arrival_map is None or arrival_route is None
+            or arrival_map.type != ParameterType.PARAMETER_STRING
+            or arrival_route.type != ParameterType.PARAMETER_STRING
+            or not arrival_map.string_value.strip()
+            or not arrival_route.string_value.strip()
+        ):
+            self._waypoint_status = normal
+            return
+        arrival = resolve_follower_waypoint(
+            arrival_route.string_value, follower
+        )
+        if not arrival.valid:
+            self._waypoint_status = normal
+            return
+        try:
+            path = FilePath(arrival_map.string_value).expanduser()
+            if not path.is_absolute():
+                raise ValueError('elevator_arrival_map_file is not absolute')
+            keepout = resolve_keepout_selection(path)
+            override = MapSelection(self._map_reader.state_path.resolve(), keepout)
+        except (OSError, ValueError) as error:
+            self._waypoint_status = SelectionStatus(
+                None, f'elevator_arrival_map_invalid {error}'
+            )
+            return
+        self._waypoint_status = SelectionStatus(
+            WaypointSelection(arrival.value.route),
+            'elevator_arrival_waypoint_verified',
+        )
+        self._map_override_status = SelectionStatus(
+            override, 'elevator_arrival_map_verified',
         )
 
     def _desired_selection(self, now: float):
-        map_status = self._map_reader.read()
+        # A live-map mismatch must prevent publishing a selection, not prevent
+        # the read-only discovery of the new route/map pair needed to resolve it.
+        # The subsequent live-map/route guards remain authoritative.
+        if (self._follower is not None
+                and self._follower_received_at is not None
+                and 0.0 <= now - self._follower_received_at <= self._follower_timeout
+                and not self._waypoint_status.valid):
+            self._request_waypoint_parameter(now)
+        map_status = (
+            self._map_override_status
+            if getattr(self, '_map_override_status', None) is not None
+            else self._map_reader.read()
+        )
         if not map_status.valid:
             return None, map_status.reason
         live_map_monitor = getattr(self, '_live_map_monitor', None)
@@ -456,7 +594,6 @@ class ReferencePlannerAutoSupervisor(Node):
             )
             return None, self._waypoint_status.reason
         if not self._waypoint_status.valid:
-            self._request_waypoint_parameter(now)
             return None, self._waypoint_status.reason
         candidate = RuntimeSelection(
             map_status.value, self._waypoint_status.value

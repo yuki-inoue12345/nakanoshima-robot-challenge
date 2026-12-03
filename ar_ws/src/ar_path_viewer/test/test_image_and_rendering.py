@@ -610,6 +610,37 @@ def test_large_costmap_warning_is_prominent_and_clears(alert, color_channel):
     assert np.array_equal(cleared[109:202, 10:411], image[109:202, 10:411])
 
 
+def test_elevator_wait_compacts_only_live_costmap_alert():
+    image = np.full((480, 640, 3), 55, np.uint8)
+    alert = CostmapAlert(
+        "LETHAL COST NEAR PATH", "lethal_path", "path_distance_m=0.1"
+    )
+    compact = render_frame(
+        image, [], "NO PATH", costmap_alert=alert,
+        compact_costmap_alert=True, operator_statuses=('ELEVATOR WAIT',),
+    )
+    baseline = render_frame(
+        image, [], "NO PATH", compact_costmap_alert=True,
+        operator_statuses=('ELEVATOR WAIT',),
+    )
+    normal = render_frame(image, [], "NO PATH", costmap_alert=alert)
+    held = render_frame(
+        image, [], "NO PATH", compact_costmap_alert=True,
+        costmap_alert_history=CostmapAlertHistory(alert, 1.0, "CLEARED"),
+        operator_statuses=('ELEVATOR WAIT',),
+    )
+    # The central alert region stays free while the current evidence is fixed
+    # in the small upper-right panel.  Cleared history is never called current.
+    assert np.array_equal(
+        compact[109:202, 10:411], baseline[109:202, 10:411]
+    )
+    assert not np.array_equal(normal[109:202, 10:411], image[109:202, 10:411])
+    assert np.count_nonzero(compact[50:95, 426:631] != image[50:95, 426:631]) > 500
+    assert np.array_equal(
+        held[50:95, 426:631], baseline[50:95, 426:631]
+    )
+
+
 def test_large_warning_has_ascii_fallback_without_optional_japanese_font(monkeypatch):
     monkeypatch.setattr(display_window, "_japanese_font", lambda: None)
     image = np.zeros((480, 640, 3), np.uint8)

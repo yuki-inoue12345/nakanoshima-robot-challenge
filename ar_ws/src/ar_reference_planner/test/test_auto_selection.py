@@ -23,6 +23,7 @@ from ar_reference_planner.runtime_selection import (
 )
 from PIL import Image
 import pytest
+from rcl_interfaces.msg import ParameterType, ParameterValue
 from robotbase_waypoint_interfaces.msg import WaypointFollowerState
 import yaml
 
@@ -286,6 +287,76 @@ def test_waiting_for_follower_state_recovers_after_verified_snapshot(tmp_path):
 
     assert desired == selection
     assert reason == 'selection_verified'
+
+
+def test_arrival_parameters_override_stale_launcher_selection_only_on_hash_match(
+    tmp_path,
+):
+    from ar_reference_planner.route import load_route
+
+    old_map = _map(tmp_path, 'old_map')
+    arrival_map = _map(tmp_path, 'arrival_map')
+    old_route = load_route(str(_route(tmp_path, 'old_route')))
+    arrival_route = load_route(str(_route(tmp_path, 'arrival_route', 20.0)))
+    state_path = tmp_path / '.launcher_state.yaml'
+    _state_file(state_path, old_map)
+    values = [ParameterValue(
+        type=ParameterType.PARAMETER_STRING, string_value=value,
+    ) for value in (
+        str(old_route.path), str(arrival_map), str(arrival_route.path),
+    )]
+
+    class Future:
+        @staticmethod
+        def result():
+            return SimpleNamespace(values=values)
+
+    future = Future()
+    fake = SimpleNamespace(
+        _parameter_future=future,
+        _parameter_request_names=(
+            'waypoint_file', 'elevator_arrival_map_file',
+            'elevator_arrival_waypoint_file',
+        ),
+        _follower=_follower(arrival_route),
+        _map_reader=SimpleNamespace(state_path=state_path),
+        _waypoint_status=SelectionStatus(None, 'waiting'),
+        _map_override_status=None,
+        _parameter_retry=1.0,
+    )
+    ReferencePlannerAutoSupervisor._parameter_result(
+        fake, future,
+        (arrival_route.sha256, len(arrival_route.waypoints)),
+    )
+
+    assert fake._waypoint_status.valid
+    assert fake._waypoint_status.value.route.sha256 == arrival_route.sha256
+    assert fake._map_override_status.valid
+    assert fake._map_override_status.value.map_yaml == arrival_map.resolve()
+    fake._follower_received_at = 10.0
+    fake._follower_timeout = 2.5
+    fake._live_map_monitor = None
+    fake._guard_map_route_transition = lambda candidate: (
+        candidate, 'selection_verified'
+    )
+    desired, reason = ReferencePlannerAutoSupervisor._desired_selection(
+        fake, 10.1
+    )
+    assert desired.map_selection.map_yaml == arrival_map.resolve()
+    assert desired.waypoint_selection.route.sha256 == arrival_route.sha256
+    assert reason == 'selection_verified'
+
+    # A typed route that matches neither public nor arrival parameter remains
+    # unavailable; the stale Launcher map cannot authorize a mixed pair.
+    other_route = load_route(str(_route(tmp_path, 'other_route', 40.0)))
+    future2 = Future()
+    fake._parameter_future = future2
+    fake._follower = _follower(other_route)
+    ReferencePlannerAutoSupervisor._parameter_result(
+        fake, future2, (other_route.sha256, len(other_route.waypoints)),
+    )
+    assert not fake._waypoint_status.valid
+    assert fake._map_override_status is None
 
 
 def test_map_switch_waits_for_new_follower_route_before_restart(tmp_path):
@@ -822,3 +893,161 @@ def test_finished_shape_and_time_are_verified(tmp_path):
         assert not resolve_follower_waypoint(str(route.path), changed).valid
     assert validate_snapshot(finished, route, 'map',
                              finished.stamp_ns + 3_000_000_000, 2.5).startswith('stale_state')
+
+
+def test_tick_queries_new_arrival_route_while_launcher_map_is_stale(
+    tmp_path, monkeypatch,
+):
+    from builtin_interfaces.msg import Time
+    from nav_msgs.msg import OccupancyGrid
+    from ar_reference_planner import auto_supervisor as module
+    from ar_reference_planner.live_map_monitor import LiveMapMonitor
+    from ar_reference_planner.route import load_route
+
+    state_path = tmp_path / '.launcher_state.yaml'
+    old_map = _map(tmp_path, 'old_live_map')
+    new_map = _map(tmp_path, 'new_live_map')
+    document = yaml.safe_load(new_map.read_text())
+    document['origin'] = [2.0, -2.0, 0.0]
+    new_map.write_text(yaml.safe_dump(document), encoding='utf-8')
+    old = _selection(state_path, old_map, _route(tmp_path, 'old_live_route'))
+    arrival = load_route(str(_route(tmp_path, 'new_live_route', 20.0)))
+    old_route = old.waypoint_selection.route
+    clock = [10.0]
+    monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    node = ReferencePlannerAutoSupervisor
+    monitor = LiveMapMonitor()
+
+    def grid(x):
+        message = OccupancyGrid()
+        message.header.frame_id = 'map'
+        message.info.width = 12
+        message.info.height = 10
+        message.info.resolution = 0.05
+        message.info.origin.position.x = float(x)
+        message.info.origin.position.y = -2.0
+        message.info.origin.orientation.w = 1.0
+        message.data = [0] * 120
+        return message
+
+    monitor.observe(grid(-1))
+    assert monitor.selection_reason(old.map_selection.keepout.map_signature) == ''
+    lists, gets, published, reconciled = [], [], [], []
+
+    class Future:
+        def add_done_callback(self, callback):
+            self.callback = callback
+
+        def result(self):
+            return self.value
+
+        def complete(self, value):
+            self.value = value
+            self.callback(self)
+
+    class Service:
+        def __init__(self, calls):
+            self.calls = calls
+
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, request):
+            future = Future()
+            self.calls.append((request, future))
+            return future
+
+    def clock_now():
+        ns = int((20.0 + clock[0] - 10.0) * 1e9)
+        sec, nano = divmod(ns, 1_000_000_000)
+        return SimpleNamespace(nanoseconds=ns, to_msg=lambda: Time(
+            sec=sec, nanosec=nano))
+
+    fake = SimpleNamespace(
+        _live_map_monitor=monitor, _active_selection=old,
+        _last_verified_selection=old, _active_follower_identity=_follower(old_route).identity,
+        _blocked_live_map_hash=None, _blocked_follower_identity=None,
+        _blocked_route_sha256=None, _blocked_map_identity=None,
+        _map_reader=LauncherMapStateReader(state_path),
+        _follower=_follower(old_route), _follower_received_at=10.0,
+        _follower_timeout=2.5, _last_follower_source_ns=20_000_000_000,
+        _waypoint_status=SelectionStatus(old.waypoint_selection, 'verified'),
+        _parameter_future=None, _parameter_identity=None,
+        _map_override_status=None, _next_parameter_query_at=0.0,
+        _parameter_retry=1.0,
+        _parameter_list_service=Service(lists),
+        _parameter_get_service=Service(gets),
+        _process=SimpleNamespace(process=None, running=False),
+        _check_planner_activation=lambda now: None,
+        _last_map_selection_key=None,
+        _map_selection_publisher=SimpleNamespace(publish=published.append),
+        get_logger=lambda: SimpleNamespace(info=lambda message: None),
+        get_clock=lambda: SimpleNamespace(now=clock_now),
+        get_parameter=lambda name: SimpleNamespace(value='map'),
+    )
+    for name in ('_request_waypoint_parameter', '_parameter_list_result',
+                 '_parameter_result', '_desired_selection',
+                 '_guard_map_route_transition', '_clear_follower'):
+        setattr(fake, name, getattr(node, name).__get__(fake))
+
+    # Replace only process management, not the map/route or RPC state machine.
+    def reconcile(desired, reason, now=None):
+        reconciled.append((desired, reason))
+        node._publish_map_selection(fake, desired, reason)
+        fake._active_selection = desired
+
+    fake._reconcile = reconcile
+    old_pending = Future()
+    fake._parameter_future = old_pending
+    fake._parameter_future_started_at = 10.0
+    fake._parameter_identity = (old_route.sha256, len(old_route.waypoints))
+    node._live_map_callback(fake, grid(2))
+    assert published and not published[-1].valid
+    assert fake._blocked_route_sha256 == old_route.sha256
+    node._tick(fake)
+    assert not lists and reconciled[-1][0] is None
+
+    # Arrival bridge's new typed heartbeat. This is deliberately synthetic;
+    # the actual bag has no DDS endpoint/typed-state metadata for full replay.
+    clock[0] = 10.3
+    msg = WaypointFollowerState()
+    msg.schema_version = WaypointFollowerState.SCHEMA_VERSION
+    msg.header.stamp = clock_now().to_msg()
+    msg.header.frame_id = 'map'
+    msg.route_sha256 = arrival.sha256
+    msg.next_waypoint_index = 0
+    msg.next_waypoint_number = arrival.waypoints[0].number
+    msg.navigation_mode = 'to_pose'
+    msg.goal_generation = 4
+    msg.activity = WaypointFollowerState.ACTIVITY_NAVIGATING
+    msg.reference_allowed = True
+    msg.safe_section_end_index = 0
+    msg.waypoint_count = len(arrival.waypoints)
+    node._follower_callback(fake, msg)
+    assert fake._parameter_future is None
+    clock[0] = 10.5
+    node._tick(fake)
+    assert len(lists) == 1 and reconciled[-1][0] is None
+    assert fake._parameter_future is lists[0][1]
+    node._parameter_result(fake, old_pending, fake._parameter_identity)
+    assert fake._parameter_future is lists[0][1]
+    names = ['elevator_arrival_map_file', 'elevator_arrival_waypoint_file']
+    lists[0][1].complete(SimpleNamespace(result=SimpleNamespace(names=names)))
+    assert len(gets) == 1
+    assert gets[0][0].names == ['waypoint_file', *names]
+    node._tick(fake)
+    assert reconciled[-1][0] is None
+    values = [ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=v)
+              for v in (str(old_route.path), str(new_map), str(arrival.path))]
+    gets[0][1].complete(SimpleNamespace(values=values))
+    clock[0] = 10.75
+    node._tick(fake)
+    desired, reason = reconciled[-1]
+    assert reason == 'selection_verified'
+    assert desired.map_selection.map_yaml == new_map.resolve()
+    assert desired.waypoint_selection.route.sha256 == arrival.sha256
+    assert published[-1].valid and published[-1].route_sha256 == arrival.sha256
+    assert fake._blocked_live_map_hash is None
+    node._live_map_callback(fake, grid(3))
+    node._tick(fake)
+    assert reconciled[-1][0] is None and not published[-1].valid

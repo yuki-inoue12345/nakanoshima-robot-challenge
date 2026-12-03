@@ -9,6 +9,7 @@ when the modern follower's native ``reference_state_topic`` parameter exists.
 
 import math
 from pathlib import Path
+import re
 from time import monotonic, monotonic_ns
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
@@ -37,6 +38,16 @@ _ACTIVE_STATUSES = {
     GoalStatus.STATUS_ACCEPTED,
     GoalStatus.STATUS_EXECUTING,
 }
+
+_ARRIVAL_READY_LOG = (
+    'Elevator destination map ready; starting arrival waypoints'
+)
+_ARRIVAL_START_LOG = re.compile(r'\[WP:(\d+)\] waiting for elevator cycle')
+_ROUTE_LOADED_LOG = re.compile(r'Loaded \d+ waypoints from .+')
+_BASE_PARAMETER_NAMES = ('waypoint_file', 'navigation_mode', 'map_frame')
+_ARRIVAL_PARAMETER_NAMES = (
+    'elevator_arrival_map_file', 'elevator_arrival_waypoint_file',
+)
 
 
 def next_goal_generation(previous: int) -> int:
@@ -109,6 +120,16 @@ class LegacyFollowerBridge(Node):
         self._modern_follower = False
         self._follower_parameters_available = False
         self._route = None
+        self._base_route = None
+        self._base_route_path = None
+        self._arrival_route = None
+        self._arrival_map_path = None
+        self._arrival_selected = False
+        self._arrival_ready_stamp = None
+        self._arrival_event_stamp = -math.inf
+        self._arrival_configuration = None
+        self._arrival_start = None
+        self._arrival_commit_configuration = None
         self._navigation_mode = None
         self._map_frame = 'map'
         self._publisher = None
@@ -126,8 +147,11 @@ class LegacyFollowerBridge(Node):
         self._through_feedback = None
         self._last_progress = None
         self._last_reason = None
+        self._follower_log_node_name = str(
+            self.get_parameter('follower_log_node_name').value
+        )
         self._completion_gate = LegacyCompletionGate(
-            str(self.get_parameter('follower_log_node_name').value),
+            self._follower_log_node_name,
             float(self.get_parameter('completion_evidence_window_sec').value),
             float(self.get_parameter('completion_followup_window_sec').value),
         )
@@ -268,11 +292,16 @@ class LegacyFollowerBridge(Node):
         # optional name first works for both declared and undeclared cases.
         if list_service is None:
             future = self._parameter_client.list_parameters(
-                prefixes=['reference_state_topic'], depth=1
+                prefixes=[
+                    'reference_state_topic', *_ARRIVAL_PARAMETER_NAMES,
+                ],
+                depth=1,
             )
         else:
             request = ListParameters.Request()
-            request.prefixes = ['reference_state_topic']
+            request.prefixes = [
+                'reference_state_topic', *_ARRIVAL_PARAMETER_NAMES,
+            ]
             request.depth = 1
             future = list_service.call_async(request)
         self._parameter_future = future
@@ -304,12 +333,16 @@ class LegacyFollowerBridge(Node):
             return
 
         self._modern_follower = False
+        request_names = list(_BASE_PARAMETER_NAMES)
+        request_names.extend(
+            name for name in _ARRIVAL_PARAMETER_NAMES if name in names
+        )
         try:
             get_service = getattr(self, '_parameter_get_service', None)
             if get_service is None:
-                parameter_future = self._parameter_client.get_parameters([
-                    'waypoint_file', 'navigation_mode', 'map_frame',
-                ])
+                parameter_future = self._parameter_client.get_parameters(
+                    request_names
+                )
             else:
                 if not get_service.service_is_ready():
                     self._parameter_transport_failed(
@@ -317,7 +350,7 @@ class LegacyFollowerBridge(Node):
                     )
                     return
                 request = GetParameters.Request()
-                request.names = ['waypoint_file', 'navigation_mode', 'map_frame']
+                request.names = request_names
                 parameter_future = get_service.call_async(request)
         except Exception as error:  # noqa: BLE001 - ROS service transport
             self._parameter_transport_failed(
@@ -326,11 +359,16 @@ class LegacyFollowerBridge(Node):
             return
         self._parameter_future = parameter_future
         self._parameter_future_since = monotonic()
+        self._parameter_request_names = tuple(request_names)
         parameter_future.add_done_callback(self._on_parameters)
 
-    def _on_parameters(self, future) -> None:
+    def _on_parameters(self, future, requested_names=None) -> None:
         if future is not self._parameter_future:
             return
+        if requested_names is None:
+            requested_names = getattr(
+                self, '_parameter_request_names', _BASE_PARAMETER_NAMES
+            )
         self._parameter_future = None
         try:
             values = list(future.result().values)
@@ -343,10 +381,10 @@ class LegacyFollowerBridge(Node):
                 f'follower_parameter_query_failed {error}'
             )
             return
-        if len(values) != 3:
+        if len(values) != len(requested_names):
             self._parameter_transport_failed(
                 'follower_parameter_response_incomplete '
-                f'expected=3 actual={len(values)}'
+                f'expected={len(requested_names)} actual={len(values)}'
             )
             return
         self._follower_parameters_available = True
@@ -357,11 +395,12 @@ class LegacyFollowerBridge(Node):
             self._legacy_verified = False
             self._log_reason('legacy_follower_required_parameter_missing')
             return
-        route_path = Path(values[0].string_value).expanduser()
-        mode = values[1].string_value
+        parameters = dict(zip(requested_names, values))
+        route_path = Path(parameters['waypoint_file'].string_value).expanduser()
+        mode = parameters['navigation_mode'].string_value
         frame = (
-            values[2].string_value
-            if values[2].type == ParameterType.PARAMETER_STRING
+            parameters['map_frame'].string_value
+            if parameters['map_frame'].type == ParameterType.PARAMETER_STRING
             else 'map'
         )
         try:
@@ -374,13 +413,88 @@ class LegacyFollowerBridge(Node):
             self._legacy_verified = False
             self._log_reason(f'legacy_follower_configuration_invalid {error}')
             return
-        identity = (route.sha256, mode, frame)
+        arrival_route = None
+        arrival_map_path = None
+        arrival_map_value = parameters.get('elevator_arrival_map_file')
+        arrival_route_value = parameters.get('elevator_arrival_waypoint_file')
+        try:
+            if (
+                arrival_map_value is not None
+                and arrival_route_value is not None
+                and arrival_map_value.type == ParameterType.PARAMETER_STRING
+                and arrival_route_value.type == ParameterType.PARAMETER_STRING
+                and arrival_map_value.string_value.strip()
+                and arrival_route_value.string_value.strip()
+            ):
+                arrival_map_path = Path(
+                    arrival_map_value.string_value
+                ).expanduser()
+                arrival_route_path = Path(
+                    arrival_route_value.string_value
+                ).expanduser()
+                if not arrival_map_path.is_absolute():
+                    raise ValueError('elevator_arrival_map_file is not absolute')
+                if not arrival_route_path.is_absolute():
+                    raise ValueError(
+                        'elevator_arrival_waypoint_file is not absolute'
+                    )
+                if not arrival_map_path.is_file():
+                    raise FileNotFoundError(arrival_map_path)
+                arrival_route = load_route(str(arrival_route_path))
+        except (OSError, ValueError) as error:
+            # Optional handoff data is never allowed to invalidate the normal
+            # route.  It only disables the elevator-arrival recovery path.
+            arrival_route = None
+            arrival_map_path = None
+            self._log_reason(
+                f'legacy_elevator_arrival_configuration_invalid {error}'
+            )
+        base_changed = (
+            getattr(self, '_base_route', None) is not None
+            and (self._base_route.sha256 != route.sha256
+                 or self._base_route.path != route.path
+                 or self._navigation_mode != mode or self._map_frame != frame)
+        )
+        if base_changed:
+            self._arrival_selected = False
+            self._arrival_ready_stamp = None
+            self._arrival_start = None
+            self._arrival_commit_configuration = None
+        configuration = None if arrival_route is None else (
+            route.path, route.sha256, mode, frame,
+            arrival_route.path, arrival_route.sha256,
+            arrival_map_path.resolve(),
+        )
+        # An old commitment cannot authorize a different optional parameter
+        # snapshot, including an arrival YAML modified in place.
+        if configuration != getattr(self, '_arrival_configuration', None):
+            self._arrival_start = None
+        self._arrival_configuration = configuration
+        self._base_route = route
+        self._base_route_path = route_path
+        self._arrival_route = arrival_route
+        self._arrival_map_path = arrival_map_path
+        if getattr(self, '_arrival_selected', False) and (
+            configuration is None or configuration != getattr(
+                self, '_arrival_commit_configuration', None
+            )
+        ):
+            self._legacy_verified = False
+            self._log_reason('legacy_elevator_arrival_commit_configuration_changed')
+            return
+        selected_route = (
+            arrival_route
+            if getattr(self, '_arrival_selected', False)
+            and arrival_route is not None
+            else route
+        )
+        identity = (selected_route.sha256, mode, frame)
         previous = None if self._route is None else (
             self._route.sha256,
             self._navigation_mode,
             self._map_frame,
         )
-        self._route = route
+        self._route = selected_route
         self._navigation_mode = mode
         self._map_frame = frame
         self._legacy_verified = True
@@ -389,8 +503,49 @@ class LegacyFollowerBridge(Node):
             self._reset_goal_binding('legacy_follower_configuration_changed')
         self._log_reason(
             'legacy_follower_verified '
-            f'route={route.sha256[:12]} mode={mode}'
+            f'route={selected_route.sha256[:12]} mode={mode}'
         )
+
+    def _select_arrival_route(self, source_stamp: float) -> bool:
+        """Adopt only the route the Follower explicitly committed to run."""
+        route = getattr(self, '_arrival_route', None)
+        map_path = getattr(self, '_arrival_map_path', None)
+        configuration = getattr(self, '_arrival_configuration', None)
+        start = getattr(self, '_arrival_start', None)
+        if (route is None or map_path is None or configuration is None
+                or start is None or start[1] != configuration
+                or source_stamp <= start[0]
+                or not getattr(self, '_legacy_verified', False)
+                or not getattr(self, '_follower_parameters_available', False)):
+            self._log_reason('legacy_elevator_arrival_commit_unbound')
+            return False
+        # Consume the observed start once; never associate this log with a
+        # later, unknown parameter response. Long elevator waits are valid.
+        self._arrival_start = None
+        self._arrival_selected = True
+        self._arrival_ready_stamp = source_stamp
+        self._arrival_commit_configuration = configuration
+        self._route = route
+        self._reset_goal_binding('legacy_elevator_arrival_route_verified')
+        # Cross-topic DDS ordering can deliver the new action status before
+        # this rosout message. Rebind only a unique fresh goal whose source
+        # start timestamp proves that it began after the commitment. The plan
+        # cache remains empty and still needs a new matching endpoint.
+        mode = self._navigation_mode
+        active = getattr(self, '_active_goals', {}).get(mode, ())
+        if len(active) == 1:
+            started = getattr(self, '_goal_start_stamps', {}).get(
+                mode, {}
+            ).get(active[0])
+            if started is not None and started >= source_stamp:
+                goal, _reason = self._active_goal(monotonic())
+                if goal == active[0]:
+                    self._goal_uuid = goal
+        self._log_info(
+            'legacy_elevator_arrival_route_selected '
+            f'route={route.sha256[:12]} map={map_path}'
+        )
+        return True
 
     def _on_status(self, mode: str, message: GoalStatusArray) -> None:
         completion_gate = getattr(self, '_completion_gate', None)
@@ -490,6 +645,70 @@ class LegacyFollowerBridge(Node):
             return
         now = monotonic()
         source_stamp = _ros_stamp_seconds(message.stamp)
+        expected_name = getattr(self, '_follower_log_node_name', None)
+        if expected_name is None:
+            try:
+                expected_name = self.get_parameter(
+                    'follower_log_node_name'
+                ).value
+            except AttributeError:
+                expected_name = None
+        expected_name = (
+            None if expected_name is None else str(expected_name).lstrip('/')
+        )
+        ros_now = None
+        if expected_name is not None:
+            clock_value = self.get_clock().now()
+            nanoseconds = getattr(clock_value, 'nanoseconds', None)
+            ros_now = (
+                None if nanoseconds is None else nanoseconds * 1e-9
+            )
+        fresh_follower_log = (
+            source_stamp is not None
+            and expected_name is not None and ros_now is not None
+            and str(message.name).lstrip('/') == expected_name
+            and -0.25 <= ros_now - source_stamp <= 1.5
+        )
+        text = str(message.msg).strip()
+        if fresh_follower_log:
+            level = int(message.level)
+            start = _ARRIVAL_START_LOG.fullmatch(text) if level == 20 else None
+            loaded = level == 20 and _ROUTE_LOADED_LOG.fullmatch(text)
+            ready = level == 20 and text == _ARRIVAL_READY_LOG
+            fault = level == 40 and text.endswith('; no next waypoint will be sent')
+            if ((start or loaded or ready or fault)
+                    and source_stamp > getattr(self, '_arrival_event_stamp', -math.inf)):
+                self._arrival_event_stamp = source_stamp
+                if loaded:
+                    # An observed Follower route load/restart revokes the old
+                    # handoff even when the public route hash is unchanged.
+                    self._arrival_selected = False
+                    self._arrival_ready_stamp = None
+                    self._arrival_start = None
+                    self._arrival_commit_configuration = None
+                    base = getattr(self, '_base_route', None)
+                    if base is not None and (
+                            self._route is None or self._route.sha256 != base.sha256):
+                        self._route = base
+                        self._reset_goal_binding('legacy_follower_new_route_loaded')
+                elif fault:
+                    self._arrival_start = None
+                elif start:
+                    configuration = getattr(self, '_arrival_configuration', None)
+                    base = getattr(self, '_base_route', None)
+                    if (configuration is not None and base is not None
+                            and self._route is not None
+                            and self._route.sha256 == base.sha256
+                            and not getattr(self, '_arrival_selected', False)
+                            and getattr(self, '_legacy_verified', False)
+                            and getattr(self, '_follower_parameters_available', False)
+                            and any(w.number == int(start.group(1))
+                                    for w in base.waypoints)):
+                        self._arrival_start = (source_stamp, configuration)
+                    else:
+                        self._arrival_start = None
+                elif ready:
+                    self._select_arrival_route(source_stamp)
         gate.observe_log(
             message.name,
             message.msg,

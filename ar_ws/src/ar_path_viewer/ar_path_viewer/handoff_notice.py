@@ -1,4 +1,5 @@
 """Bounded display notices for explicit Renya Follower events, not control."""
+from collections import deque
 import math
 import re
 import threading
@@ -34,6 +35,7 @@ class HandoffNoticeGate:
         self._last_stamp = -math.inf
         self._target = None
         self._notice = None
+        self._queued_notices = deque()
         self._received = 0.0
         self._drawn = None
         self._bound_handoff = None
@@ -53,12 +55,17 @@ class HandoffNoticeGate:
         elevator_start = _ELEVATOR_START.fullmatch(text) if level == 20 else None
         reset = level == 20 and (bool(elevator_start) or text.startswith('Loaded '))
         key = None
+        keys = ()
         if ready:
             key = 'MAP SWITCH COMPLETE'
         elif level == 20 and text in (
                 'Elevator destination map ready; starting arrival waypoints',
                 'Elevator exit completed on a new map; departure route finished'):
             key = 'ELEVATOR COMPLETE'
+            # This exact Follower line is emitted only after it has verified
+            # the switched map/safety state and committed the arrival route.
+            # Present both existing result notices in a stable sequence.
+            keys = ('MAP SWITCH COMPLETE', 'ELEVATOR COMPLETE')
         elif (level == 40 and text.startswith('Map switch failed: ')
               and text.endswith('check the map/localization and restart waypoint following.')):
             key = 'MAP SWITCH FAILED'
@@ -79,6 +86,7 @@ class HandoffNoticeGate:
             if start or reset:
                 self._target = start.group(1) if start else None
                 self._notice = None
+                self._queued_notices.clear()
                 self._bound_handoff = self._failure = self._failure_drawn = None
                 if verified and (start or (elevator_start and
                         int(elevator_start.group(1)) == context[4])):
@@ -98,7 +106,12 @@ class HandoffNoticeGate:
                 # The ordinary banner and this evidence have separate lifetimes.
                 self._failure = (stamp, key, context)
             self._bound_handoff = None
-            self._notice = (stamp, key)
+            if not keys:
+                keys = (key,)
+            self._notice = (stamp, keys[0])
+            self._queued_notices = deque(
+                (stamp, queued) for queued in keys[1:]
+            )
             self._received = self._clock()
             self._drawn = None
 
@@ -127,9 +140,20 @@ class HandoffNoticeGate:
             if self._notice is None:
                 return None
             now = self._clock()
-            if (self._drawn is None and now - self._received >= 8.0
-                    or self._drawn is not None and now - self._drawn >= 2.0):
+            if self._drawn is None and now - self._received >= 8.0:
+                # If no frame presented the first result, do not revive a
+                # later queued result after an arbitrarily long GUI outage.
                 self._notice = None
+                self._queued_notices.clear()
+            elif self._drawn is not None and now - self._drawn >= 2.0:
+                if self._queued_notices and now - self._received < 8.0:
+                    self._notice = self._queued_notices.popleft()
+                    # Preserve the original receipt time for the entire
+                    # result sequence; a GUI outage cannot renew its age.
+                    self._drawn = None
+                else:
+                    self._notice = None
+                    self._queued_notices.clear()
             return self._notice
 
     def mark_drawn(self, token, key):

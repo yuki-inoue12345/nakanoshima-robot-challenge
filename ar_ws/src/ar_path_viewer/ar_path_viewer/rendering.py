@@ -192,6 +192,31 @@ def draw_costmap_alert(
         )
 
 
+def draw_compact_costmap_alert(
+    frame: np.ndarray, alert: CostmapAlert | None,
+) -> None:
+    """Show live Costmap evidence without replacing an elevator wait banner."""
+    if alert is None:
+        return
+    lethal = alert.kind in ('nearby', 'lethal_path')
+    accent = (30, 30, 245) if lethal else COSTMAP_HIGH_BGR
+    label = 'LETHAL COST' if lethal else 'HIGH COST'
+    left = max(8, frame.shape[1] - 214)
+    top, right, bottom = 50, frame.shape[1] - 10, 94
+    layer = frame.copy()
+    cv2.rectangle(layer, (left, top), (right, bottom), (18, 18, 18), -1)
+    cv2.addWeighted(layer, 0.84, frame, 0.16, 0.0, frame)
+    cv2.rectangle(frame, (left, top), (right, bottom), accent, 2)
+    cv2.putText(
+        frame, 'COSTMAP', (left + 10, top + 15),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.34, (205, 205, 205), 1, cv2.LINE_AA,
+    )
+    draw_localized_label(
+        frame, (left + 10, top + 17, right - 8, bottom - 3),
+        '危険' if lethal else '注意', label, accent, 18,
+    )
+
+
 def draw_costmap_alert_history(
     frame: np.ndarray, history: CostmapAlertHistory | None
 ) -> None:
@@ -767,6 +792,7 @@ def render_frame(
     costmap_minimap_status: str = "",
     costmap_alert: CostmapAlert | None = None,
     costmap_alert_history: CostmapAlertHistory | None = None,
+    compact_costmap_alert: bool = False,
     localization_warning: LocalizationWarning | None = None,
     robot_view_enabled: bool = False,
     robot_view_expanded: bool = False,
@@ -816,7 +842,8 @@ def render_frame(
         person_search_active = False
     displayed_alert = costmap_alert
     displayed_alert_status = "LIVE"
-    if displayed_alert is None and costmap_alert_history is not None:
+    if (not compact_costmap_alert and displayed_alert is None
+            and costmap_alert_history is not None):
         minimum_sec = (
             2.5 if costmap_alert_history.alert.kind in ("nearby", "lethal_path")
             else 2.0
@@ -1067,13 +1094,16 @@ def render_frame(
         _draw_result_card(frame, mission_display,
                           navigation_failure_display if large_navigation_failure else None)
     # Safety information is foreground; the review panel must not cover it.
-    draw_costmap_alert(frame, displayed_alert, displayed_alert_status)
+    if compact_costmap_alert:
+        draw_compact_costmap_alert(frame, displayed_alert)
+    else:
+        draw_costmap_alert(frame, displayed_alert, displayed_alert_status)
     # The independent recent-alert panel was intentionally retired.  The
     # history gate remains available to diagnostics; it is never presented as
     # a current alert.
     draw_localization_warning(frame, localization_warning)
     reserved = []
-    if displayed_alert is not None:
+    if displayed_alert is not None and not compact_costmap_alert:
         reserved.append((10, 104, min(475, frame.shape[1] - 10), 203))
     if localization_warning is not None:
         reserved.append((10, 207, min(410, frame.shape[1] - 10), 280))

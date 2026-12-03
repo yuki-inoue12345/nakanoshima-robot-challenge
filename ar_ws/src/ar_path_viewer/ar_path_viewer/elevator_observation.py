@@ -17,6 +17,11 @@ ACTIVE = frozenset(('BANK_APPROACH', 'BANK_YIELDING', 'ENTERING',
                     'WAIT_LIFT_STOP', 'WAIT_DESTINATION', 'WAIT_REOPEN',
                     'EXITING', 'WAIT_EXIT_STOP', 'ARRIVAL_HOLD',
                     'ARRIVAL_MAP_SWITCH', 'SWITCHING_MAP'))
+IN_CABIN_WAIT = frozenset((
+    'WAIT_BOARD_STOP', 'WAIT_CLOSE', 'WAIT_LIFT_START', 'WAIT_LIFT_STOP',
+    'WAIT_DESTINATION', 'WAIT_REOPEN', 'ARRIVAL_HOLD',
+))
+MAP_SWITCH = frozenset(('ARRIVAL_MAP_SWITCH', 'SWITCHING_MAP'))
 
 
 def single_elevator_source(endpoints):
@@ -71,6 +76,7 @@ class ElevatorObservation:
         self._retired_sessions = deque(maxlen=16)
         self._received = -math.inf
         self._key = None
+        self._phase = None
         self._endpoint_gid = None
         self._endpoint_barrier_ns = None
         self._confirmed_session = None
@@ -81,6 +87,7 @@ class ElevatorObservation:
         """Invalidate the displayed phase without accepting reordered data."""
         with self._lock:
             self._key = None
+            self._phase = None
 
     def observe(self, raw, now_ros, endpoint_gid, source_timestamp_ns,
                 received_timestamp_ns, observed_wall_ns):
@@ -128,6 +135,7 @@ class ElevatorObservation:
                 self._source_timestamp_ns = -1
                 self._pending = None
                 self._key = None
+                self._phase = None
             if (self._endpoint_barrier_ns is not None and (
                     source_timestamp_ns < self._endpoint_barrier_ns
                     or received_timestamp_ns < self._endpoint_barrier_ns)):
@@ -137,9 +145,10 @@ class ElevatorObservation:
                     or (session == self._session and sequence <= self._sequence)):
                 return  # Never extend freshness from a replay.
             key = self._classify(state)
+            phase = state.get('phase') if key is not None else None
             if key is None:
                 self._commit_observation(
-                    stamp, sequence, session, source_timestamp_ns, None,
+                    stamp, sequence, session, source_timestamp_ns, None, None,
                 )
                 self._pending = None
                 self._confirmed_session = None
@@ -150,7 +159,7 @@ class ElevatorObservation:
                 return
             if session == self._confirmed_session:
                 self._commit_observation(
-                    stamp, sequence, session, source_timestamp_ns, key,
+                    stamp, sequence, session, source_timestamp_ns, key, phase,
                 )
                 return
             pending = self._pending
@@ -164,22 +173,27 @@ class ElevatorObservation:
                 self._confirmed_session = session
                 self._pending = None
                 self._commit_observation(
-                    stamp, sequence, session, source_timestamp_ns, key,
+                    stamp, sequence, session, source_timestamp_ns, key, phase,
                 )
                 return
             self._pending = (session, sequence, stamp, source_timestamp_ns)
             self._key = None
+            self._phase = None
 
-    def _commit_observation(self, stamp, sequence, session, source_timestamp_ns, key):
+    def _commit_observation(
+        self, stamp, sequence, session, source_timestamp_ns, key, phase
+    ):
         self._stamp, self._sequence, self._session = stamp, sequence, session
         self._source_timestamp_ns = source_timestamp_ns
         self._received = self._clock()
         self._key = key
+        self._phase = phase
 
     def invalidate_source(self):
         """Hide output while retaining the last endpoint replay barrier."""
         with self._lock:
             self._key = None
+            self._phase = None
             self._confirmed_session = None
             self._pending = None
 
@@ -187,6 +201,7 @@ class ElevatorObservation:
         """Clear display and require two new valid samples from this endpoint."""
         with self._lock:
             self._key = None
+            self._phase = None
             self._confirmed_session = None
             self._pending = None
 
@@ -225,3 +240,23 @@ class ElevatorObservation:
                     or not -.1 <= now_ros - self._stamp <= 3.0):
                 return None
             return self._key
+
+    def phase_snapshot(self, now_ros):
+        """Return the explicit fresh phase used by stop-reason presentation."""
+        with self._lock:
+            if (self._clock() - self._received > 3.0
+                    or not math.isfinite(now_ros)
+                    or not -.1 <= now_ros - self._stamp <= 3.0):
+                return None
+            return self._phase
+
+    def stop_reason(self, now_ros):
+        """Map only explicit phases to display text; unknown remains unknown."""
+        phase = self.phase_snapshot(now_ros)
+        if phase in WAIT:
+            return 'エレベーター前待機中'
+        if phase in IN_CABIN_WAIT:
+            return 'エレベーター内待機中'
+        if phase in MAP_SWITCH:
+            return 'マップ切り替え中'
+        return None

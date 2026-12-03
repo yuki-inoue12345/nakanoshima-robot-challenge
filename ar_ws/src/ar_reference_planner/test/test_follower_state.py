@@ -457,6 +457,7 @@ def test_bad_then_good_map_between_ticks_cannot_revive_request():
     assert node._request_invalidated == 'environment_changed'
     assert reasons == ['keepout_not_ready reason=map_content_mismatch']
 
+
 def test_audit_stage2_requester_rejects_reordered_goal_after_stop(tmp_path):
     route = load_route(str(route_file(tmp_path)))
     fake = SimpleNamespace(_follower_state=None, _state_identity=None,
@@ -465,7 +466,12 @@ def test_audit_stage2_requester_rejects_reordered_goal_after_stop(tmp_path):
     fake._invalidate = lambda _reason: None
     fake._cancel_outdated_request = lambda: None
     fake.get_logger = lambda: SimpleNamespace(info=lambda _message: None)
-    fake._make_state_unavailable = lambda reason: ReferencePathRequestNode._make_state_unavailable(fake, reason)
+    fake._make_state_unavailable = (
+        lambda reason: ReferencePathRequestNode._make_state_unavailable(
+            fake, reason
+        )
+    )
+
     def emit(ns, index, generation, stopped=False):
         m = state_for(route, index=index, generation=generation)
         m.header.stamp.sec, m.header.stamp.nanosec = divmod(ns, 1_000_000_000)
@@ -491,10 +497,12 @@ def test_audit_stage2_supervisor_rejects_old_source_without_refreshing_receipt(t
                            _follower_timeout=2.5, _last_follower_source_ns=None)
     fake.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=NOW_NS))
     fake.get_parameter = lambda _name: SimpleNamespace(value='map')
+
     def clear(_reason):
         fake._follower = None
         fake._follower_received_at = None
     fake._clear_follower = clear
+
     def emit(ns, index, generation):
         m = state_for(route, index=index, generation=generation)
         m.header.stamp.sec, m.header.stamp.nanosec = divmod(ns, 1_000_000_000)

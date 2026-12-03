@@ -3152,9 +3152,12 @@ class ArPathViewerNode(Node):
         # STOPPED is a measured physical observation, not a projection.
         # Even the early FRAME SYNC WAIT branch must show it.
         early_stop_display = None
+        early_physical_stop = False
         if (autonomous_mode and (image is None or self._camera_error
                 or self._config_error or waiting_for_delayed_frame)):
-            early_stop_display, _ = ArPathViewerNode._stop_display_for_frame(self)
+            early_stop_display, early_physical_stop = (
+                ArPathViewerNode._stop_display_for_frame(self)
+            )
         if image is None:
             image = np.zeros((self._intrinsics.height, self._intrinsics.width, 3), np.uint8)
             state = "CAMERA UNAVAILABLE"
@@ -3313,6 +3316,9 @@ class ArPathViewerNode(Node):
                 costmap_minimap_status=minimap_status,
                 costmap_alert_history=(
                     ArPathViewerNode._recent_alert_history_for_ui(self)
+                ),
+                compact_costmap_alert=bool(
+                    early_physical_stop and 'ELEVATOR WAIT' in early_statuses
                 ),
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
@@ -4581,9 +4587,12 @@ class ArPathViewerNode(Node):
                     # No ownership claim or suppression of localization/TF faults.
                     elevator_hold = bool(
                         elevator_statuses and state in ('NO PATH', 'PATH STALE')
-                        and self._waypoint_progress_gate.navigation_hold_status(
-                            self._ros_now_sec()
-                        ) in ('STOPPED', 'TASK WAIT', 'PAUSED')
+                        and (
+                            physical_stop
+                            or self._waypoint_progress_gate.navigation_hold_status(
+                                self._ros_now_sec()
+                            ) in ('STOPPED', 'TASK WAIT', 'PAUSED')
+                        )
                     )
                     if not (elevator_hold or (
                         crosswalk_wait and state in ('NO PATH', 'PATH STALE')
@@ -4739,7 +4748,19 @@ class ArPathViewerNode(Node):
                         'ELEVATOR FAULT': 'エレベーター異常',
                         'LOCALIZATION LOST': '自己位置ロスト',
                     }.get(navigation_failure_display.reason, '理由不明')
+                elif not person_search_active:
+                    elevator = getattr(self, '_elevator_observation', None)
+                    elevator_reason = (
+                        None if elevator is None else
+                        elevator.stop_reason(self._ros_now_sec())
+                    )
+                    if elevator_reason is not None:
+                        reason = elevator_reason
                 stop_display = replace(stop_display, reason_japanese=reason)
+            compact_costmap_alert = bool(
+                physical_stop and handoff_token is None
+                and 'ELEVATOR WAIT' in elevator_statuses
+            )
             render_started_monotonic = time.monotonic()
             frame = render_frame(
                 image,
@@ -4794,6 +4815,7 @@ class ArPathViewerNode(Node):
                 costmap_minimap_status=minimap_status,
                 costmap_alert=costmap_alert,
                 costmap_alert_history=costmap_alert_history,
+                compact_costmap_alert=compact_costmap_alert,
                 localization_warning=localization_warning,
                 robot_view_enabled=robot_view_enabled,
                 robot_view_expanded=robot_view_expanded,
