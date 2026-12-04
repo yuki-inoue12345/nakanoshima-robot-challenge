@@ -561,33 +561,63 @@ class ReferencePathRequestNode(Node):
             f'last_active_age_sec={age_text} grace_active={active}'
         )
 
+    def _planner_state_unavailable(self) -> None:
+        """Fail closed without releasing an outstanding planning action."""
+        self._planner_active = False
+        self._invalidate('reference_planner_not_active')
+        if self._active_generation is not None:
+            self._request_invalidated = 'planner_state_unavailable'
+            self._cancel_active_request('planner_state_reference_cancel_failed')
+
     def _query_planner_state(self, now: float) -> None:
-        """Poll only this package's namespaced Planner lifecycle state."""
-        if self._planner_state_future is not None:
-            return
+        """Retry a lost GetState response without trusting stale callbacks."""
+        pending = self._planner_state_future
+        if pending is not None:
+            if now - self._last_planner_state_query < 3.5:
+                return
+            # The query deadline uses the same monotonic clock as _tick.
+            # Detach before cancel(): cancellation may invoke a callback.
+            self._planner_state_future = None
+            self._planner_state_unavailable()
+            pending.cancel()
+            self.get_logger().warning('reference_planner_state_query_timeout')
         if now - self._last_planner_state_query < 1.0:
             return
         self._last_planner_state_query = now
         if not self._planner_state_client.service_is_ready():
-            self._planner_active = False
+            self._planner_state_unavailable()
             return
-        self._planner_state_future = self._planner_state_client.call_async(
-            GetState.Request())
-        self._planner_state_future.add_done_callback(
-            self._planner_state_response)
-
-    def _planner_state_response(self, future) -> None:
-        self._planner_state_future = None
         try:
-            self._planner_active = (
-                future.result().current_state.id == State.PRIMARY_STATE_ACTIVE)
+            future = self._planner_state_client.call_async(GetState.Request())
         except Exception as error:  # noqa: BLE001 - retry on the next poll
-            self._planner_active = False
+            self._planner_state_unavailable()
             self.get_logger().warning(
                 f'reference_planner_state_query_failed error={error}'
             )
-        if not self._planner_active:
-            self._invalidate('reference_planner_not_active')
+            return
+        self._planner_state_future = future
+        future.add_done_callback(self._planner_state_response)
+
+    def _planner_state_response(self, future) -> None:
+        """Accept only the currently outstanding, unexpired state query."""
+        if self._planner_state_future is not future:
+            return
+        self._planner_state_future = None
+        if monotonic() - self._last_planner_state_query >= 3.5:
+            self._planner_state_unavailable()
+            self.get_logger().warning('reference_planner_state_query_timeout')
+            return
+        try:
+            active = future.result().current_state.id == State.PRIMARY_STATE_ACTIVE
+        except Exception as error:  # noqa: BLE001 - retry on the next poll
+            active = False
+            self.get_logger().warning(
+                f'reference_planner_state_query_failed error={error}'
+            )
+        if active:
+            self._planner_active = True
+        else:
+            self._planner_state_unavailable()
 
     def _send_request(self, now: float) -> None:
         if self._follower_state is None or self._horizon is None:
