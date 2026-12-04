@@ -840,6 +840,26 @@ def render_frame(
         stop_display = None
         operator_statuses = ()
         person_search_active = False
+    terminal_failure = bool(
+        navigation_status == 'NAVIGATION FAILED' and mission_display is not None
+        and mission_display.finished and mission_display.failed
+    )
+    if terminal_failure:
+        # Presentation only. The caller still evaluates/logs live safety data.
+        # A frozen result is not a reversible warning and cannot be dismissed
+        # by movement, a stale route, or a retained Costmap alert.
+        state = 'NAVIGATION HOLD'
+        segments = reference_segments = ()
+        guidance = None
+        waypoint_status = final_waypoint_status = observed_rotation_status = ''
+        costmap_projection = costmap_explanation = costmap_minimap = None
+        costmap_sync_hold_age_sec = None
+        costmap_alert = costmap_alert_history = localization_warning = None
+        robot_view_enabled = False
+        operator_statuses = ()
+        person_search_active = False
+        navigation_failure_display = None
+        route_completion_panel = True
     displayed_alert = costmap_alert
     displayed_alert_status = "LIVE"
     if (not compact_costmap_alert and displayed_alert is None
@@ -851,8 +871,7 @@ def render_frame(
         if costmap_alert_history.age_sec <= minimum_sec:
             displayed_alert = costmap_alert_history.alert
             displayed_alert_status = costmap_alert_history.current_status
-    failed = bool(navigation_status == "NAVIGATION FAILED"
-                  and mission_display is not None and mission_display.failed)
+    failed = terminal_failure
     if navigation_status == "NAVIGATION FAILED" and not failed:
         navigation_status = ""
     complete = navigation_status == "ROUTE COMPLETE" or failed

@@ -1,16 +1,16 @@
 """Failure-result and display-only stalled-navigation state.
 
-The deployed Renya Follower publishes an explicit successful completion, but
-does not publish an independently verifiable terminal *mission failure*.  A
-Nav2 goal abort followed by process or node disappearance is ambiguous: the
+The deployed Renya Follower publishes explicit successful completion and
+specific terminal elevator faults, but no generic terminal mission failure
+for every Nav2 abort. A goal abort followed by process disappearance is ambiguous: the
 Follower may retry, skip, be cancelled by an operator, crash, or be killed.
 Consequently the Viewer must never manufacture a terminal result from process
 monitoring.  Runtime aborts create bounded notices. A separately correlated failure and
 continuous physical stop may authorize a reversible display, never completion.
 
-``FailureResult`` is retained so the existing failed-result rendering can be
-used if a future read-only interface supplies an authenticated contract.  No
-current production callback constructs it.
+``FailureResult`` is used only for a bound explicit Follower elevator terminal
+fault (finished=True committed before the ERROR log). Generic navigation
+aborts, process disappearance and elapsed waiting time cannot create it.
 """
 
 from dataclasses import dataclass
@@ -21,7 +21,7 @@ import time
 
 @dataclass(frozen=True)
 class FailureResult:
-    """A future, explicitly authenticated terminal failure observation."""
+    """An explicitly correlated terminal failure observation."""
 
     view: object
     reason: str

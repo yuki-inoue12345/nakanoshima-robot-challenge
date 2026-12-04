@@ -105,8 +105,8 @@ from .projection import (
 from .reference_path import ReferencePathGate
 from .route_destination import destination_from_reference_state
 from .handoff_notice import HandoffNoticeGate
+from .mission_failure import FailureResult, NavigationFailureDisplayGate
 from .navigation_notice import NavigationNoticeGate
-from .mission_failure import NavigationFailureDisplayGate
 from .result_display import ArrivalEvidence, CompletionMotionGate
 from .elevator_observation import (
     ElevatorObservation, TOPIC as ELEVATOR_STATE_TOPIC, elevator_source_gid,
@@ -1981,7 +1981,7 @@ class ArPathViewerNode(Node):
         return bound
 
     def _navigation_failure_for_frame(self, physically_stopped, *, excluded=False):
-        """Reversible warning only: never latch a terminal mission result."""
+        """Keep aborts reversible; latch only a bound explicit elevator terminal fault."""
         display_gate = getattr(self, '_navigation_failure_display', None)
         notice = getattr(self, '_navigation_notice', None)
         handoff = getattr(self, '_handoff_notice', None)
@@ -2023,6 +2023,18 @@ class ArPathViewerNode(Node):
                             and stamp is not None and 0.0 <= now - stamp <= stop_gate.stale_sec
                             and stop_gate.is_stopped())
             episode = stop_gate.candidate_since if verified else None
+        terminal = (None if handoff is None or boundary is None
+                    else handoff.terminal_snapshot(boundary[0]))
+        if (terminal is not None and terminal[1] == 'ELEVATOR FAULT'
+                and not pending and observation is not None
+                and observation[1] == 'STOPPED' and verified):
+            # HandoffNoticeGate requires the same route/goal/WP, fresh source
+            # stamps and a preceding elevator request. The exact Follower log
+            # commits finished=True; an elevator phase or timeout alone cannot
+            # reach this path. UI exclusions must not undo a terminal result.
+            ArPathViewerNode._latch_mission_failure(
+                self, FailureResult(observation[2], terminal[1], terminal[0]),
+            )
         loss_gate = getattr(self, '_localization_loss', None)
         loss = (None if loss_gate is None or handoff_evidence is not None else
                 loss_gate.related_failure(evidence, context, now))
@@ -2037,6 +2049,26 @@ class ArPathViewerNode(Node):
         if display is not None and loss is not None:
             return replace(display, reason='LOCALIZATION LOST')
         return display
+
+    def _frozen_failure_render_args(self):
+        """Keep the terminal result visible even during camera/TF preview fallback."""
+        result = getattr(self, '_route_completion', None)
+        if (getattr(self, '_operation_mode', 'autonomous') != 'autonomous'
+                or result is None or not result.get('failed')):
+            return {}
+        distance = result['distance']
+        return {
+            'navigation_status': 'NAVIGATION FAILED',
+            'mission_display': MissionDisplay(
+                passed=result['passed'], total=result['total'],
+                next_number=result['waypoint_number'],
+                odom_distance_m=distance.observed_m if distance.available else None,
+                odom_lower_bound=distance.is_observed_lower_bound,
+                elapsed_sec=result['elapsed_sec'], finished=True, failed=True,
+                failure_reason=result['failure_reason'], reached=result.get('reached'),
+                reached_exact=result.get('reached_exact', False),
+            ),
+        }
 
     def _navigation_mission_context(self):
         """Return the one fresh, actively navigating Follower goal identity."""
@@ -2096,6 +2128,7 @@ class ArPathViewerNode(Node):
                 'distance': snapshot,
                 'failed': True,
                 'failure_reason': result.reason,
+                'failure_evidence_stamp': result.stamp,
             }
             self._final_waypoint_success = None
             navigation = getattr(self, '_navigation_notice', None)
@@ -2424,7 +2457,13 @@ class ArPathViewerNode(Node):
                         failure_display.clear()
                     handoff = getattr(self, '_handoff_notice', None)
                     if handoff is not None:
-                        handoff.discard_failure()
+                        # A valid source stamp may slightly lead receipt time.
+                        # Retire through that evidence, not newer-run notices.
+                        handoff.discard_failure(notice_through=(
+                            max(completion['completed_ros_sec'], completion.get(
+                                'failure_evidence_stamp', completion['completed_ros_sec']
+                            )) if completion.get('failed') else None
+                        ))
                 self._route_completion = None
                 self._mission_ui_cached = None
                 self._final_waypoint_success = None
@@ -3169,6 +3208,10 @@ class ArPathViewerNode(Node):
             early_stop_display, early_physical_stop = (
                 ArPathViewerNode._stop_display_for_frame(self)
             )
+            if handoff_notice is not None:
+                handoff_notice.snapshot()  # expire the displayed ordinary notice
+            ArPathViewerNode._navigation_failure_for_frame(self, early_physical_stop)
+        frozen_failure_args = ArPathViewerNode._frozen_failure_render_args(self)
         if image is None:
             image = np.zeros((self._intrinsics.height, self._intrinsics.width, 3), np.uint8)
             state = "CAMERA UNAVAILABLE"
@@ -3191,6 +3234,7 @@ class ArPathViewerNode(Node):
                 robot_view_expanded=robot_view_expanded,
                 stop_display=early_stop_display,
                 operation_mode=operation_mode,
+                **frozen_failure_args,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         elif self._camera_error:
@@ -3216,6 +3260,7 @@ class ArPathViewerNode(Node):
                 robot_view_expanded=robot_view_expanded,
                 stop_display=early_stop_display,
                 operation_mode=operation_mode,
+                **frozen_failure_args,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         elif self._config_error:
@@ -3241,6 +3286,7 @@ class ArPathViewerNode(Node):
                 robot_view_expanded=robot_view_expanded,
                 stop_display=early_stop_display,
                 operation_mode=operation_mode,
+                **frozen_failure_args,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         elif getattr(self, "_operation_mode", "autonomous") == "manual_mapping":
@@ -3337,6 +3383,7 @@ class ArPathViewerNode(Node):
                 operator_statuses=early_statuses,
                 operator_status_drawn=(handoff_drawn.append if handoff_token or navigation_token else None),
                 operation_mode=operation_mode,
+                **frozen_failure_args,
             )
             render_duration_sec = time.monotonic() - render_started_monotonic
         else:
@@ -4635,6 +4682,10 @@ class ArPathViewerNode(Node):
                     or 'WP SKIPPED' in navigation_statuses
                 ),
             )
+            # A formal terminal fault may have latched in this very frame.
+            route_completion = getattr(self, '_route_completion', None)
+            if route_completion is not None and route_completion.get('failed'):
+                navigation_status = 'NAVIGATION FAILED'
             if 'LOCALIZATION LOST' in navigation_statuses:
                 # The generic localization warning would otherwise obscure
                 # the more specific banner and the large loss card forever.

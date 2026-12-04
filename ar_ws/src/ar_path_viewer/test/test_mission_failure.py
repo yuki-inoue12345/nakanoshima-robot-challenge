@@ -192,7 +192,7 @@ def test_failed_card_path_is_reserved_for_future_authenticated_contract():
     assert logs[-1].startswith('route_failure_latched ')
 
 
-def test_reserved_failed_card_remains_distinct_and_warning_safe():
+def test_terminal_failed_card_has_priority_but_never_leaks_to_mapping():
     assert STATUSES['NAVIGATION FAILED'].level == 'red'
     mission = MissionDisplay(
         passed=11, total=24, next_number=12, odom_distance_m=405.8,
@@ -209,14 +209,12 @@ def test_reserved_failed_card_remains_distinct_and_warning_safe():
         image, [], 'NAVIGATION HOLD', route_completion_panel=False, **kwargs,
     )
     assert np.count_nonzero(large[170:310, 90:550]) > 3000
-    assert np.array_equal(small[170:310, 90:550], image[170:310, 90:550])
-    assert np.count_nonzero(small[400:478, 8:338]) > 1000
+    assert np.array_equal(small, large)
     warning = CostmapAlert('LETHAL', 'nearby', 'nearest_lethal_m=0.2')
     warned = render_frame(
         image, [], 'NAVIGATION HOLD', costmap_alert=warning, **kwargs,
     )
-    assert np.array_equal(warned[210:310, 90:550], image[210:310, 90:550])
-    assert np.array_equal(warned[400:478, 8:338], small[400:478, 8:338])
+    assert np.array_equal(warned, large)
     mapping = render_frame(
         image, [], 'MAPPING READY', operation_mode='manual_mapping', **kwargs,
     )

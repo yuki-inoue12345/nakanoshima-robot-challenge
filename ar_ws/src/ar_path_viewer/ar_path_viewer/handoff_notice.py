@@ -8,6 +8,9 @@ import time
 _MAP_START = re.compile(r'Stopped at map boundary; switching to (.+)')
 _MAP_READY = re.compile(r'Map (.+) ready; restarting at waypoint 1')
 _ELEVATOR_START = re.compile(r'\[WP:(\d+)\] waiting for elevator cycle')
+_ELEVATOR_SERVER_UNAVAILABLE = (
+    'Start the elevator node with the waypoint profile first; no next waypoint will be sent'
+)
 _ELEVATOR_FAULT_PREFIXES = (
     'Elevator cycle failed: NG_', 'Elevator refused: ',
     'Elevator request failed: ', 'Elevator response failed: ',
@@ -69,7 +72,8 @@ class HandoffNoticeGate:
         elif (level == 40 and text.startswith('Map switch failed: ')
               and text.endswith('check the map/localization and restart waypoint following.')):
             key = 'MAP SWITCH FAILED'
-        elif (level == 40 and text.startswith(_ELEVATOR_FAULT_PREFIXES)
+        elif (level == 40 and (text.startswith(_ELEVATOR_FAULT_PREFIXES)
+              or text == _ELEVATOR_SERVER_UNAVAILABLE)
               and text.endswith('; no next waypoint will be sent')):
             key = 'ELEVATOR FAULT'
         if not (start or reset or key):
@@ -115,6 +119,15 @@ class HandoffNoticeGate:
             self._received = self._clock()
             self._drawn = None
 
+    def terminal_snapshot(self, mission_identity):
+        """Return fresh bound terminal evidence independently of banner visibility."""
+        with self._lock:
+            context = tuple(mission_identity) if mission_identity is not None else None
+            if (self._failure is not None and self._failure[2] == context
+                    and 0.0 <= self._clock() - self._received < 8.0):
+                return self._failure
+            return None
+
     def failure_snapshot(self, mission_identity):
         """Only a bound fault whose ordinary banner actually completed its hold."""
         with self._lock:
@@ -130,9 +143,22 @@ class HandoffNoticeGate:
                 return self._failure
             return None
 
-    def discard_failure(self):
+    def discard_failure(self, *, notice_through=None):
+        """Retire evidence; only a verified restart may retire old fault banners."""
         with self._lock:
             self._bound_handoff = self._failure = self._failure_drawn = None
+            if notice_through is not None:
+                def old_fault(token):
+                    return (token is not None and token[0] <= notice_through
+                            and token[1] in ('ELEVATOR FAULT', 'MAP SWITCH FAILED'))
+
+                self._queued_notices = deque(
+                    token for token in self._queued_notices if not old_fault(token)
+                )
+                if old_fault(self._notice):
+                    self._notice = (self._queued_notices.popleft()
+                                    if self._queued_notices else None)
+                    self._drawn = None
 
     def snapshot(self):
         """Return a current notice token, or None, without extending it."""
