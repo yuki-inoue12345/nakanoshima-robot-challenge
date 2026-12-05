@@ -57,8 +57,17 @@ class SharedCameraSource(Node):
             if shared_path else None
         )
         try:
-            self._source = LatestImageSource(V4L2TimestampCameraSource(
-                device, self._width, self._height, fps=self._fps))
+            self._capture = V4L2TimestampCameraSource(
+                device, self._width, self._height, fps=self._fps,
+                fixed_framerate=bool(shared_path and self._fps == 30.0 and
+                                     os.environ.get('KOKO_NAVI_FIXED_FPS', '1') == '1'))
+            self.get_logger().info(
+                'camera_dynamic_framerate=' + self._capture.dynamic_framerate_reason)
+            try:
+                self._source = LatestImageSource(self._capture)
+            except BaseException:
+                self._capture.close()
+                raise
         except BaseException:
             if self._shared_writer is not None:
                 self._shared_writer.close()
@@ -236,6 +245,8 @@ class SharedCameraSource(Node):
     def close_source(self):
         try:
             self._source.close()
+            self.get_logger().info(
+                'camera_dynamic_framerate_close=' + self._capture.dynamic_framerate_reason)
         finally:
             if self._shared_writer is not None:
                 self._shared_writer.close()

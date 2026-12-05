@@ -102,6 +102,10 @@ class _StreamParm(C.Structure):
     _fields_ = [("type", C.c_uint32), ("parm", _StreamParmUnion)]
 
 
+class _Control(C.Structure):
+    _fields_ = [("id", C.c_uint32), ("value", C.c_int32)]
+
+
 def _ioctl(direction, number, struct_type):
     # Linux generic _IOC layout, supported here on x86_64 Linux (NUC).
     return ((direction << 30) | (C.sizeof(struct_type) << 16) |
@@ -120,6 +124,9 @@ _STREAMON = _ioctl(1, 18, C.c_int)
 _STREAMOFF = _ioctl(1, 19, C.c_int)
 _G_PARM = _ioctl(3, 21, _StreamParm)
 _S_PARM = _ioctl(3, 22, _StreamParm)
+_G_CTRL = _ioctl(3, 27, _Control)
+_S_CTRL = _ioctl(3, 28, _Control)
+_EXPOSURE_AUTO_PRIORITY = 0x009a0903
 _TIMESTAMP_MASK = 0x0000E000
 _TIMESTAMP_MONOTONIC = 0x00002000
 _TIMESTAMP_SOURCE_MASK = 0x00070000
@@ -179,12 +186,14 @@ class V4L2TimestampCameraSource:
     kernel is an explicit startup error: do not fall back to stale OpenCV input.
     """
 
-    def __init__(self, device, width, height, fps=None):
+    def __init__(self, device, width, height, fps=None, *, fixed_framerate=False):
         if sys.platform != 'linux' or C.sizeof(C.c_void_p) != 8:
             raise OSError('V4L2 timestamp capture requires 64-bit Linux')
         if not isinstance(device, str) or not device.startswith('/dev/'):
             raise ValueError('V4L2 capture requires an absolute /dev video device')
         self._fd = -1
+        self._dynamic_framerate_original = None
+        self.dynamic_framerate_reason = 'not_requested'
         self._mappings = []
         self._running = False
         self.frame_timestamp_monotonic = None
@@ -209,6 +218,8 @@ class V4L2TimestampCameraSource:
             if fmt.fmt.pix.pixelformat != _MJPEG:
                 raise OSError('V4L2 camera does not support MJPEG at this resolution')
             self._configure_capture_rate()
+            if fixed_framerate:
+                self._configure_fixed_framerate()
             req = _RequestBuffers()
             req.count = 4
             req.type = _VIDEO_CAPTURE
@@ -228,9 +239,61 @@ class V4L2TimestampCameraSource:
             data_type = C.c_int(_VIDEO_CAPTURE)
             fcntl.ioctl(self._fd, _STREAMON, data_type, True)
             self._running = True
+            if fixed_framerate:
+                self._verify_fixed_framerate()
         except Exception:
             self.close()
             raise
+
+    def _read_dynamic_framerate(self):
+        control = _Control(_EXPOSURE_AUTO_PRIORITY, 0)
+        fcntl.ioctl(self._fd, _G_CTRL, control, True)
+        if control.value not in (0, 1):
+            raise ValueError('unexpected dynamic framerate control value')
+        return int(control.value)
+
+    def _write_dynamic_framerate(self, value):
+        control = _Control(_EXPOSURE_AUTO_PRIORITY, int(value))
+        fcntl.ioctl(self._fd, _S_CTRL, control, True)
+
+    def _configure_fixed_framerate(self):
+        # Only the boolean frame-interval control is changed. Exposure mode,
+        # gain, image dimensions, focus and every other control are untouched.
+        try:
+            self._dynamic_framerate_original = self._read_dynamic_framerate()
+            if self._dynamic_framerate_original != 0:
+                self._write_dynamic_framerate(0)
+            self._verify_fixed_framerate()
+        except (OSError, ValueError) as exc:
+            self.dynamic_framerate_reason = (
+                'configure_failed_' + type(exc).__name__)
+
+    def _verify_fixed_framerate(self):
+        if self._dynamic_framerate_original is None:
+            return
+        try:
+            value = self._read_dynamic_framerate()
+            self.dynamic_framerate_reason = (
+                'disabled_verified' if value == 0 else 'still_enabled')
+        except (OSError, ValueError) as exc:
+            self.dynamic_framerate_reason = (
+                'readback_failed_' + type(exc).__name__)
+
+    def _restore_dynamic_framerate(self):
+        original = getattr(self, '_dynamic_framerate_original', None)
+        if original is None:
+            return
+        try:
+            if self._read_dynamic_framerate() != original:
+                self._write_dynamic_framerate(original)
+            if self._read_dynamic_framerate() != original:
+                raise ValueError('dynamic framerate restoration mismatch')
+            self.dynamic_framerate_reason = 'restored_verified'
+        except (OSError, ValueError) as exc:
+            self.dynamic_framerate_reason = (
+                'restore_failed_' + type(exc).__name__)
+        finally:
+            self._dynamic_framerate_original = None
 
     @staticmethod
     def _validate_requested_fps(value):
@@ -521,6 +584,7 @@ class V4L2TimestampCameraSource:
                 except OSError:
                     pass
                 self._running = False
+            self._restore_dynamic_framerate()
             for region in getattr(self, '_mappings', []):
                 region.close()
             self._mappings = []

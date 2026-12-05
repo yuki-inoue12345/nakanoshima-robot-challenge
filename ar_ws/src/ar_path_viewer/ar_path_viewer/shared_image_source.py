@@ -13,7 +13,8 @@ import numpy as np
 
 ENV_PATH = 'KOKO_NAVI_SHM_FRAME_FILE'
 HEADER_SIZE = 64
-MAGIC = b'KOKOSHM1'
+MAGIC = b'KOKOSHM2'
+SLOT_COUNT = 3
 # magic, generation, handoff monotonic ns, original ROS stamp ns, dimensions,
 # verified SOE flag, CRC32. All fields committed under the same file lock.
 HEADER = struct.Struct('<8sQQqIIII')
@@ -36,12 +37,46 @@ def _open_mapping(path, width, height, writable):
         raise
 
 
+
+def slot_paths(path):
+    """Three distinct inodes, each with its own nonblocking flock."""
+    path = os.fspath(path)
+    return (path, path + '.1', path + '.2')
+
+
+def _close_slots(slots):
+    for fd, mapping in slots:
+        try:
+            mapping.close()
+        finally:
+            os.close(fd)
+
+
+def _open_slots(path, width, height, writable):
+    slots = []
+    inodes = set()
+    try:
+        for name in slot_paths(path):
+            fd, mapping = _open_mapping(name, width, height, writable)
+            slots.append((fd, mapping))
+            info = os.fstat(fd)
+            identity = (info.st_dev, info.st_ino)
+            if identity in inodes:
+                raise ValueError('shared camera slots must be distinct files')
+            inodes.add(identity)
+        return slots
+    except BaseException:
+        _close_slots(slots)
+        raise
+
+
 class SharedFrameWriter:
     """One owner writes; never waits for the reader or replays old frames."""
 
     def __init__(self, path, width, height):
         self.width, self.height = int(width), int(height)
-        self._fd, self._map = _open_mapping(path, self.width, self.height, True)
+        self._slots = _open_slots(path, self.width, self.height, True)
+        self._next_slot = 0
         self.sequence = 0
         self.written = 0
         self.lock_skips = 0
@@ -57,32 +92,37 @@ class SharedFrameWriter:
                 or not frame.flags.c_contiguous or int(stamp_ns) <= 0):
             self.errors += 1
             return False
-        try:
-            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.lock_skips += 1
-            return False
-        try:
-            # Invalidate first: abrupt owner death cannot commit torn pixels.
-            self._map[:8] = b'\0' * 8
-            pixels = memoryview(frame).cast('B')
-            crc = zlib.crc32(pixels)
-            self._map[HEADER_SIZE:] = pixels
-            HEADER.pack_into(self._map, 0, MAGIC, self.sequence,
-                             time.monotonic_ns(), int(stamp_ns), self.width,
-                             self.height, int(bool(verified)), crc)
-            self.written += 1
-            return True
-        finally:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        # Never hold more than one slot lock. A reader holding one slot
+        # cannot block all three writes. A skipped slot is not a dropped frame.
+        pixels = memoryview(frame).cast('B')
+        crc = zlib.crc32(pixels)
+        for offset in range(SLOT_COUNT):
+            index = (self._next_slot + offset) % SLOT_COUNT
+            fd, mapping = self._slots[index]
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            try:
+                # Publish magic last; an interrupted write is not committed.
+                mapping[:8] = b'\0' * 8
+                mapping[HEADER_SIZE:] = pixels
+                HEADER.pack_into(mapping, 0, b'\0' * 8, self.sequence,
+                                 time.monotonic_ns(), int(stamp_ns), self.width,
+                                 self.height, int(bool(verified)), crc)
+                mapping[:8] = MAGIC
+                self.written += 1
+                self._next_slot = (index + 1) % SLOT_COUNT
+                return True
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        self.lock_skips += 1
+        return False
 
     def close(self):
         if not self._closed:
             self._closed = True
-            try:
-                self._map.close()
-            finally:
-                os.close(self._fd)
+            _close_slots(self._slots)
 
 
 @dataclass(frozen=True)
@@ -121,7 +161,7 @@ class SharedLatestImageSource:
         self._max_age = float(max_age_sec)
         if not .05 <= self._max_age <= 1.0:
             raise ValueError('invalid shared camera max frame age')
-        self._fd, self._map = _open_mapping(path, self._width, self._height, False)
+        self._slots = _open_slots(path, self._width, self._height, False)
         self._closed = False
         self._metrics_enabled = bool(metrics_enabled)
         self._last_seen = 0
@@ -143,13 +183,31 @@ class SharedLatestImageSource:
         self.last_read_metrics = None
         if self._closed:
             return None
+        # Read only small headers during selection. Copy one frame under its
+        # own lock; revalidate the selected header after reacquiring the lock.
+        newest = None
+        for index, (fd, mapping) in enumerate(self._slots):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            try:
+                magic, seq, *_ = HEADER.unpack_from(mapping)
+                if (magic == MAGIC and seq > self._last_seen and
+                        (newest is None or seq > newest[0])):
+                    newest = (seq, index)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        if newest is None:
+            return None
+        fd, mapping = self._slots[newest[1]]
         try:
-            fcntl.flock(self._fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
         try:
-            magic, seq, sent, stamp, w, h, verified, crc = HEADER.unpack_from(self._map)
-            if magic != MAGIC or seq <= self._last_seen:
+            magic, seq, sent, stamp, w, h, verified, crc = HEADER.unpack_from(mapping)
+            if magic != MAGIC or seq < newest[0] or seq <= self._last_seen:
                 return None
             gap = max(0, seq-self._last_seen-1) if self._last_seen else 0
             self._last_seen = seq
@@ -160,11 +218,10 @@ class SharedLatestImageSource:
                     or stamp <= 0 or not 0 <= handoff_age <= self._max_age):
                 self._rejected += 1
                 return None
-            # Private bytes under lock. CRC and writable ndarray copy outside.
             copy_start = time.monotonic()
-            pixels = self._map[HEADER_SIZE:]
+            pixels = mapping[HEADER_SIZE:]
         finally:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)
         if zlib.crc32(pixels) != crc:
             self._rejected += 1
             return None
@@ -205,7 +262,4 @@ class SharedLatestImageSource:
     def close(self):
         if not self._closed:
             self._closed = True
-            try:
-                self._map.close()
-            finally:
-                os.close(self._fd)
+            _close_slots(self._slots)

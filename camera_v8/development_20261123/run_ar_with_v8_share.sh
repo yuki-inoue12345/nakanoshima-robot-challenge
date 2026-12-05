@@ -108,7 +108,10 @@ case "$TRANSPORT" in
     shm)
         SHM_DIR=$(mktemp -d /dev/shm/koko_navi_camera.XXXXXXXX)
         export KOKO_NAVI_SHM_FRAME_FILE="$SHM_DIR/frame.bin"
-        (umask 077; truncate -s $((64+640*480*3)) "$KOKO_NAVI_SHM_FRAME_FILE")
+        (umask 077
+         for suffix in '' .1 .2; do
+             truncate -s $((64+640*480*3)) "${KOKO_NAVI_SHM_FRAME_FILE}${suffix}"
+         done)
         ;;
     ros) ;;
     *) echo "Invalid camera transport: $TRANSPORT" >&2; exit 2 ;;
