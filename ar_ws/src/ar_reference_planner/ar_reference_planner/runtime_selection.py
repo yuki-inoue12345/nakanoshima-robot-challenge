@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import re
 import time
 from typing import Mapping
 
@@ -24,6 +25,104 @@ from .keepout_config import (
     resolve_keepout_selection,
 )
 from .route import load_route, Route
+
+
+_SWITCH_START = re.compile(r'Stopped at map boundary; switching to (.+)')
+_SWITCH_READY = re.compile(r'Map (.+) ready; restarting at waypoint 1')
+_ROUTE_LOADED = re.compile(r'Loaded \d+ waypoints from .+')
+
+
+@dataclass(frozen=True)
+class MapHandoff:
+    """Destination bound to a matching pair of Renya Follower log events."""
+
+    name: str
+    start_ns: int
+    map_yaml: Path
+    route: Route
+    ready_ns: int = 0
+
+
+class NormalMapHandoff:
+    """Track the internal map switch without changing Follower parameters."""
+
+    def __init__(self):
+        """Start without any authority to override the public selection."""
+        self.pending: MapHandoff | None = None
+        self.committed: MapHandoff | None = None
+        self.blocked = False
+        self.reload_ns = 0
+        self._last_ns = 0
+
+    def observe(self, message, now_ns, expected_node, departure, maps_dir):
+        """Accept fresh ordered start, success, failure and reload events."""
+        if not expected_node or str(message.name).lstrip('/') != expected_node.lstrip('/'):
+            return ''
+        stamp = message.stamp
+        ns = int(stamp.sec) * 10**9 + int(stamp.nanosec)
+        if (not 0 <= stamp.nanosec < 10**9 or ns <= self._last_ns
+                or not -250_000_000 <= now_ns - ns <= 1_500_000_000):
+            return ''
+        text = str(message.msg).strip()
+        start = _SWITCH_START.fullmatch(text) if message.level == 20 else None
+        ready = _SWITCH_READY.fullmatch(text) if message.level == 20 else None
+        loaded = message.level == 20 and _ROUTE_LOADED.fullmatch(text)
+        failed = (message.level == 40 and text.startswith('Map switch failed: ')
+                  and text.endswith('check the map/localization and restart waypoint following.'))
+        if not (start or ready or loaded or failed):
+            return ''
+        self._last_ns = ns
+        if loaded:
+            affected = self.blocked or self.committed is not None
+            self.pending = self.committed = None
+            self.blocked = False
+            if affected or self.reload_ns:
+                self.reload_ns = ns
+            return 'reload' if affected else ''
+        if start:
+            self.pending = self.committed = None
+            self.blocked = True
+            name = start[1]
+            if (departure is None or maps_dir is None or name in ('.', '..')
+                    or '/' in name or '\\' in name or name.endswith('.yaml')
+                    or not any(wp.change_map == name for wp in departure.waypoints)):
+                return 'blocked'
+            try:
+                target = load_route(str(departure.path.parent / f'{name}.yaml'))
+                map_yaml = (maps_dir / f'{name}.yaml').resolve(strict=True)
+            except (OSError, ValueError, yaml.YAMLError):
+                return 'blocked'
+            self.pending = MapHandoff(name, ns, map_yaml, target)
+            return 'blocked'
+        if failed:
+            self.pending = None
+            self.blocked = self.blocked or self.committed is not None
+            self.committed = None
+            return 'blocked' if self.blocked else ''
+        if self.pending is None or ready[1] != self.pending.name:
+            return ''
+        pending = self.pending
+        try:
+            unchanged = load_route(str(pending.route.path)).sha256 == pending.route.sha256
+        except (OSError, ValueError, yaml.YAMLError):
+            unchanged = False
+        if not unchanged:
+            self.pending = None
+            return 'blocked'
+        self.committed = MapHandoff(
+            pending.name, pending.start_ns, pending.map_yaml, pending.route, ns,
+        )
+        self.pending = None
+        self.blocked = False
+        return 'ready'
+
+
+def follower_maps_directory(parameters, waypoint_file: Path) -> Path:
+    """Match Renya's maps_dir parameter and sibling maps fallback."""
+    value = parameters.get('maps_dir')
+    raw = '' if value is None else value.string_value
+    return (Path(raw).expanduser().resolve() if raw else
+            waypoint_file.resolve().parent.parent / 'maps')
 
 
 @dataclass(frozen=True)

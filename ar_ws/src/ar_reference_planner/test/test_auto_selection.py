@@ -475,6 +475,137 @@ def test_supervisor_invalidates_before_start_switch_and_follower_stop(tmp_path):
     ]
 
 
+@pytest.mark.parametrize('after_gap', [
+    'recover', 'recover_delayed', 'recover_clock_paused', 'map_changed', 'route_changed',
+])
+def test_normal_map_handoff_follower_dropout_preserves_only_matching_planner(
+    tmp_path, monkeypatch, after_gap,
+):
+    """Apply real selection and reconcile on both sides of the grace boundary."""
+    from builtin_interfaces.msg import Time
+    from robotbase_waypoint_interfaces.msg import ReferencePathState
+
+    state_path = tmp_path / '.launcher.yaml'
+    old = _selection(state_path, _map(tmp_path, 'map_a'), _route(tmp_path, 'route_a'))
+    active = _selection(state_path, _map(tmp_path, 'map_b'), _route(tmp_path, 'route_b', 10.))
+    _state_file(state_path, old.map_selection.map_yaml)
+    route = active.waypoint_selection.route
+    clock = [20.]
+    paused = [after_gap == 'recover_clock_paused']
+    events, paths, states = [], [], []
+
+    class Process:
+        running = True
+
+        def stop(self):
+            self.running = False
+            events.append('stop')
+
+        def start(self, command):
+            self.running = True
+            events.append(('start', command))
+
+    monitor = SimpleNamespace(source_ns=19_000_000_000, selection_reason=lambda _: '')
+    values = {'map_frame': 'map', 'reference_namespace': 'ar_reference',
+              'robot_base_frame': 'robot/base_footprint', 'use_sim_time': False,
+              'reference_params_file': ''}
+    fake = SimpleNamespace(
+        _normal_handoff=SimpleNamespace(
+            blocked=False, committed=SimpleNamespace(
+                route=route, start_ns=18_000_000_000, ready_ns=19_500_000_000,
+            ),
+        ),
+        _normal_map_selection=active.map_selection, _normal_handoff_verified=True,
+        _active_selection=active, _live_map_monitor=monitor,
+        _map_reader=LauncherMapStateReader(state_path), _map_override_status=None,
+        _waypoint_status=SelectionStatus(None, 'unused_old_public_waypoint_file'),
+        _follower=_follower(route), _follower_received_at=20.,
+        _follower_timeout=2.5, _follower_process_grace=5.,
+        _blocked_map_identity=None, _blocked_live_map_hash=None,
+        _process=Process(), _next_process_retry_at=0., _last_invalid_reason=None,
+        _child_state_token='child-b',
+        _path_publisher=SimpleNamespace(publish=paths.append),
+        _state_publisher=SimpleNamespace(publish=states.append),
+        get_parameter=lambda name: SimpleNamespace(value=values[name]),
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(
+            nanoseconds=20_000_000_000 if paused[0] else round(clock[0] * 1e9),
+            to_msg=lambda: Time(sec=int(clock[0])),
+        )),
+        get_logger=lambda: SimpleNamespace(info=lambda _: None, warning=lambda _: None),
+        _close_child_state=lambda: events.append('close'),
+        _open_child_state=lambda: '/private/new',
+    )
+    node = ReferencePlannerAutoSupervisor
+    for name in ('_guard_map_route_transition', '_clear_follower', '_invalidate', '_reconcile'):
+        setattr(fake, name, getattr(node, name).__get__(fake))
+    monkeypatch.setattr('ar_reference_planner.auto_supervisor.monotonic', lambda: clock[0])
+    if after_gap == 'recover_delayed':
+        fake._follower_received_at = 20.4
+
+    def child_path():
+        follower = fake._follower
+        return ReferencePathState(
+            valid=True, schema_version=ReferencePathState.SCHEMA_VERSION,
+            route_sha256=follower.route_sha256, waypoint_count=follower.waypoint_count,
+            next_waypoint_index=follower.next_index, next_waypoint_number=follower.next_number,
+            navigation_mode=follower.navigation_mode, goal_generation=follower.goal_generation,
+            safe_section_end_index=follower.safe_end_index,
+        )
+
+    def reconcile(at):
+        clock[0] = at
+        desired, reason = node._desired_selection(fake, at)
+        fake._reconcile(desired, reason, at)
+        return desired, reason
+
+    for at in (22.6, 27.5):
+        selected, reason = reconcile(at)
+        assert selected is None and reason.startswith('follower_state_stale_grace ')
+        assert not states[-1].valid and not paths[-1].poses
+        assert fake._process.running and fake._active_selection is active
+        assert events == []
+        sent = len(states)
+        node._relay_child_state(fake, child_path(), 'child-b')
+        assert len(states) == sent
+
+    paused[0] = False
+    if after_gap == 'map_changed':
+        monitor.selection_reason = lambda _: 'live_map_content_mismatch'
+        assert reconcile(27.5) == (None, 'live_map_content_mismatch')
+    elif after_gap == 'route_changed':
+        fake._follower = replace(_follower(old.waypoint_selection.route), stamp_ns=27_500_000_000)
+        fake._follower_received_at = 27.5
+        fake._waypoint_status = SelectionStatus(old.waypoint_selection, 'verified')
+        monitor.selection_reason = lambda signature: (
+            '' if signature == active.map_selection.keepout.map_signature
+            else 'live_map_geometry_mismatch'
+        )
+        assert reconcile(27.5) == (None, 'live_map_geometry_mismatch')
+    else:
+        fake._follower = replace(_follower(route), stamp_ns=27_500_000_000)
+        fake._follower_received_at = 27.5
+        assert reconcile(27.5)[0].identity == active.identity
+        assert events == []
+        node._relay_child_state(fake, child_path(), 'child-b')
+        assert states[-1].valid
+        assert reconcile(35.01)[1].startswith('follower_state_stale ')
+        assert fake._follower is None
+
+    assert events == ['close', 'stop']
+    assert not fake._process.running and fake._active_selection is None
+    if after_gap.startswith('recover'):
+        assert reconcile(35.1)[0] is None
+        fake._follower = replace(_follower(route), stamp_ns=35_200_000_000)
+        fake._follower_received_at = 35.2
+        selected, reason = reconcile(35.2)
+        assert reason == 'selection_verified'
+        assert selected.identity == active.identity
+        assert fake._process.running
+        command = events[-1][1]
+        assert f'map:={active.map_selection.map_yaml}' in command
+        assert f'waypoint_file:={route.path}' in command
+
+
 def test_process_command_uses_verified_dynamic_paths_and_no_control_action(tmp_path):
     state_path = tmp_path / '.launcher_state.yaml'
     selection = _selection(
@@ -895,8 +1026,9 @@ def test_finished_shape_and_time_are_verified(tmp_path):
                              finished.stamp_ns + 3_000_000_000, 2.5).startswith('stale_state')
 
 
+@pytest.mark.parametrize('handoff_order', ['elevator', 'map_first', 'ready_first'])
 def test_tick_queries_new_arrival_route_while_launcher_map_is_stale(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, handoff_order,
 ):
     from builtin_interfaces.msg import Time
     from nav_msgs.msg import OccupancyGrid
@@ -904,16 +1036,26 @@ def test_tick_queries_new_arrival_route_while_launcher_map_is_stale(
     from ar_reference_planner.live_map_monitor import LiveMapMonitor
     from ar_reference_planner.route import load_route
 
+    normal_switch = handoff_order != 'elevator'
     state_path = tmp_path / '.launcher_state.yaml'
     old_map = _map(tmp_path, 'old_live_map')
     new_map = _map(tmp_path, 'new_live_map')
     document = yaml.safe_load(new_map.read_text())
     document['origin'] = [2.0, -2.0, 0.0]
     new_map.write_text(yaml.safe_dump(document), encoding='utf-8')
-    old = _selection(state_path, old_map, _route(tmp_path, 'old_live_route'))
+    routes_dir = tmp_path / 'waypoints'
+    routes_dir.mkdir()
+    old = _selection(state_path, old_map, _route(routes_dir, 'old_live_route'))
     arrival = load_route(str(_route(tmp_path, 'new_live_route', 20.0)))
+    if normal_switch:
+        # Renya resolves both destinations from the same change_map name.
+        arrival = load_route(str(_route(routes_dir, 'new_live_map', 20.0)))
+        document = yaml.safe_load(old.waypoint_selection.waypoint_yaml.read_text())
+        document['waypoints'][-1]['change_map'] = 'new_live_map'
+        old.waypoint_selection.waypoint_yaml.write_text(yaml.safe_dump(document))
+        old = _selection(state_path, old_map, old.waypoint_selection.waypoint_yaml)
     old_route = old.waypoint_selection.route
-    clock = [10.0]
+    clock = [9.9]
     monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
     node = ReferencePlannerAutoSupervisor
     monitor = LiveMapMonitor()
@@ -921,6 +1063,8 @@ def test_tick_queries_new_arrival_route_while_launcher_map_is_stale(
     def grid(x):
         message = OccupancyGrid()
         message.header.frame_id = 'map'
+        sec, nano = divmod(round((clock[0] + 10.) * 1e9), 10**9)
+        message.header.stamp = Time(sec=sec, nanosec=nano)
         message.info.width = 12
         message.info.height = 10
         message.info.resolution = 0.05
@@ -931,6 +1075,7 @@ def test_tick_queries_new_arrival_route_while_launcher_map_is_stale(
         return message
 
     monitor.observe(grid(-1))
+    clock[0] = 10.
     assert monitor.selection_reason(old.map_selection.keepout.map_signature) == ''
     lists, gets, published, reconciled = [], [], [], []
 
@@ -1001,9 +1146,23 @@ def test_tick_queries_new_arrival_route_while_launcher_map_is_stale(
     fake._parameter_future = old_pending
     fake._parameter_future_started_at = 10.0
     fake._parameter_identity = (old_route.sha256, len(old_route.waypoints))
-    node._live_map_callback(fake, grid(2))
+    if normal_switch:
+        from rcl_interfaces.msg import Log
+
+        fake._follower_node_name = '/koko_waypoint_follower'
+        fake._normal_map_directory = new_map.parent
+        observe = getattr(node, '_on_map_switch_log', lambda *_: None)
+        observe(fake, Log(
+            name='koko_waypoint_follower', level=20, stamp=clock_now().to_msg(),
+            msg='Stopped at map boundary; switching to new_live_map',
+        ))
+        clock[0] = 10.1
+    next_grid = grid(2)
+    if handoff_order != 'ready_first':
+        node._live_map_callback(fake, next_grid)
     assert published and not published[-1].valid
-    assert fake._blocked_route_sha256 == old_route.sha256
+    if handoff_order != 'ready_first':
+        assert fake._blocked_route_sha256 == old_route.sha256
     node._tick(fake)
     assert not lists and reconciled[-1][0] is None
 
@@ -1024,6 +1183,37 @@ def test_tick_queries_new_arrival_route_while_launcher_map_is_stale(
     msg.safe_section_end_index = 0
     msg.waypoint_count = len(arrival.waypoints)
     node._follower_callback(fake, msg)
+    if normal_switch:
+        assert node._desired_selection(fake, clock[0])[0] is None
+        observe(fake, Log(
+            name='koko_waypoint_follower', level=20, stamp=Time(sec=20, nanosec=200000000),
+            msg='Map new_live_map ready; restarting at waypoint 1',
+        ))
+        if handoff_order == 'ready_first':
+            assert node._desired_selection(fake, clock[0])[0] is None
+            node._live_map_callback(fake, next_grid)
+        desired, reason = node._desired_selection(fake, clock[0])
+        assert desired is not None, reason
+        assert desired.map_selection.map_yaml == new_map.resolve()
+        assert desired.waypoint_selection.route.sha256 == arrival.sha256
+        node._publish_map_selection(fake, desired, reason)
+        assert published[-1].valid and published[-1].route_sha256 == arrival.sha256
+        msg.activity = WaypointFollowerState.ACTIVITY_HOLDING_STOP
+        msg.reference_allowed = False
+        node._follower_callback(fake, msg)
+        assert node._desired_selection(fake, clock[0])[0] == desired
+        # A delayed old map cannot replace the verified new map.
+        late = grid(-1)
+        late.header.stamp = Time(sec=19, nanosec=900000000)
+        node._live_map_callback(fake, late)
+        assert node._desired_selection(fake, clock[0])[0] == desired
+        # A newer live sample with the wrong content must suppress selection.
+        clock[0] = 10.4
+        wrong = grid(2)
+        wrong.data[0] = 100
+        node._live_map_callback(fake, wrong)
+        assert node._desired_selection(fake, clock[0])[1] == 'live_map_content_mismatch'
+        return
     assert fake._parameter_future is None
     clock[0] = 10.5
     node._tick(fake)

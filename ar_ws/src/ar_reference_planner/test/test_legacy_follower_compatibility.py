@@ -24,6 +24,8 @@ from ar_reference_planner.legacy_completion import (
 from ar_reference_planner.legacy_follower_bridge import LegacyFollowerBridge
 from ar_reference_planner.route import load_route
 from builtin_interfaces.msg import Time
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Path as PathMessage
 import pytest
 from rcl_interfaces.msg import Log, ParameterType, ParameterValue
 import rclpy
@@ -697,6 +699,135 @@ def test_verified_arrival_commit_switches_legacy_route_without_public_param(
     assert fake._route.sha256 == base.sha256
 
 
+@pytest.mark.parametrize('outcome', ['success', 'failed', 'reload', 'elevator'])
+def test_normal_map_handoff_requires_commit_and_new_goal(tmp_path, monkeypatch, outcome):
+    """Exercise real Bridge callbacks with the public YAML unchanged."""
+    routes = tmp_path / 'waypoints'
+    maps = tmp_path / 'maps'
+    routes.mkdir()
+    maps.mkdir()
+
+    def route(name, offset, destination=''):
+        result = _route(routes, [
+            (1, offset, 0., {}), (2, offset + 3., 0., {'change_map': destination}),
+        ])
+        return load_route(str(result.path.rename(routes / f'{name}.yaml')))
+
+    base = route('base', 1., 'floor_b')
+    floor_b = route('floor_b', 10., 'floor_c')
+    floor_c = route('floor_c', 20.)
+    for name in ('floor_b', 'floor_c'):
+        (maps / f'{name}.yaml').touch()  # Supervisor verifies full signature separately.
+
+    now = [100]
+    names = ('waypoint_file', 'navigation_mode', 'map_frame', 'maps_dir',
+             'elevator_arrival_map_file', 'elevator_arrival_waypoint_file')
+    values = [ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=v)
+              for v in (str(base.path), 'to_pose', 'map', str(maps),
+                        str(maps / 'floor_c.yaml'), str(floor_c.path))]
+    rclpy.init()
+    bridge = LegacyFollowerBridge()
+    try:
+        monkeypatch.setattr(bridge, 'get_clock', lambda: SimpleNamespace(
+            now=lambda: SimpleNamespace(nanoseconds=now[0] * 10**9),
+        ))
+        monkeypatch.setattr(bridge, '_ensure_publisher', lambda: None)
+
+        def poll():
+            future = SimpleNamespace(result=lambda: SimpleNamespace(values=values))
+            bridge._parameter_future = future
+            bridge._on_parameters(future, names)
+
+        def emit(text, stamp, level=20, node='koko_waypoint_follower'):
+            bridge._on_follower_log(Log(name=node, level=level, msg=text, stamp=Time(sec=stamp)))
+
+        def goal(byte, stamp):
+            from action_msgs.msg import GoalStatus
+
+            status = GoalStatus(status=GoalStatus.STATUS_EXECUTING)
+            status.goal_info.goal_id.uuid = [byte] * 16
+            status.goal_info.stamp = Time(sec=stamp)
+            bridge._on_status('to_pose', GoalStatusArray(status_list=[status]))
+
+        def plan(x, stamp):
+            pose = PoseStamped()
+            pose.pose.position.x = x
+            msg = PathMessage(poses=[pose])
+            msg.header.frame_id = 'map'
+            msg.header.stamp = Time(sec=stamp)
+            bridge._on_plan(msg)
+
+        poll()
+        goal(1, 100)
+        plan(4., 100)
+        assert bridge._resolve_progress(monotonic())[0].next_index == 1
+        emit('Map floor_b ready; restarting at waypoint 1', 100, node='other')
+        assert bridge._route == base
+        now[0] = 101
+        emit('Stopped at map boundary; switching to floor_b', 101)
+        assert bridge._normal_handoff.blocked
+        now[0] = 102
+        if outcome == 'failed':
+            emit('Map switch failed: timeout. Navigation is held stopped; '
+                 'check the map/localization and restart waypoint following.', 102, level=40)
+        elif outcome == 'reload':
+            emit(f"Loaded 2 waypoints from '{base.path}', start=1", 102)
+        now[0] = 103
+        rejected = outcome in ('failed', 'reload')
+        emit('Map floor_b ready; restarting at waypoint 1', 102 if rejected else 103)
+        if rejected:
+            assert bridge._normal_handoff.committed is None
+            assert bridge._route == base
+            assert bridge._normal_handoff.blocked == (outcome == 'failed')
+            if outcome == 'reload':
+                assert not bridge._legacy_verified
+                poll()
+                assert bridge._legacy_verified
+                goal(1, 100)
+                plan(4., 103)
+                assert bridge._resolve_progress(monotonic())[0] is None
+                goal(2, 103)
+                plan(1., 103)
+                assert bridge._resolve_progress(monotonic())[0].next_index == 0
+            return
+
+        assert bridge._route == floor_b
+        poll()
+        assert bridge._route == floor_b
+        goal(1, 100)  # delayed /status cannot renew the old goal
+        plan(10., 104)
+        assert bridge._resolve_progress(monotonic())[1] == 'legacy_goal_precedes_normal_map_commit'
+        goal(2, 104)
+        plan(10., 102)  # even an exact matching endpoint is invalid before the handoff
+        assert bridge._resolve_progress(monotonic())[0] is None
+        plan(10., 104)
+        assert bridge._resolve_progress(monotonic())[0].next_index == 0
+        now[0] = 105
+        if outcome == 'elevator':
+            # The normal handoff changed the departure route internally.
+            # The elevator start must bind to B although waypoint_file is A.
+            emit('[WP:2] waiting for elevator cycle', 105)
+            now[0] = 106
+            emit(legacy_follower_bridge._ARRIVAL_READY_LOG, 106)
+            assert bridge._route == floor_c
+            assert bridge._normal_handoff.committed is None
+            poll()
+            assert bridge._route == floor_c
+            return
+        emit('Stopped at map boundary; switching to floor_c', 105)
+        now[0] = 107
+        goal(3, 107)  # action status is delivered before the Follower log
+        emit('Map floor_c ready; restarting at waypoint 1', 106)
+        assert bridge._route == floor_c
+        plan(20., 107)
+        assert bridge._resolve_progress(monotonic())[0].next_index == 0
+        emit('Map floor_b ready; restarting at waypoint 1', 106)
+        assert bridge._route == floor_c
+    finally:
+        bridge.destroy_node()
+        rclpy.shutdown()
+
+
 def test_parameter_service_loss_republishes_disallowed_wait():
     progress = SimpleNamespace(next_index=1, safe_end_index=2)
     published = []
@@ -937,6 +1068,7 @@ def test_scoped_follower_list_service_skips_unrelated_parameter_services():
         'reference_state_topic',
         'elevator_arrival_map_file',
         'elevator_arrival_waypoint_file',
+        'maps_dir',
     ]
     assert requests[0].depth == 1
     assert fake._parameter_future is future

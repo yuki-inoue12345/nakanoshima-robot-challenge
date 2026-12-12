@@ -20,6 +20,7 @@ class Waypoint:
     stop: bool = False
     wait_time: float = 0.0
     person_area: bool = False
+    change_map: str = ''
 
     @property
     def task_boundary(self) -> bool:
@@ -97,6 +98,9 @@ def load_route(path_value: str) -> Route:
             wait_time=_finite_float(
                 raw.get('wait_time', 0.0), f'waypoints[{index}].wait_time'
             ),
+            change_map=raw.get('change_map', '') if isinstance(
+                raw.get('change_map', ''), str
+            ) else '',
             **flags,
         )
         if waypoint.wait_time < 0.0:

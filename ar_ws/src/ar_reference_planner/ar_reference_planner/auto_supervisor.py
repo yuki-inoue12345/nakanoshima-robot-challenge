@@ -18,7 +18,7 @@ from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import OccupancyGrid
 from nav_msgs.msg import Path
-from rcl_interfaces.msg import ParameterType
+from rcl_interfaces.msg import Log, ParameterType
 from rcl_interfaces.srv import GetParameters, ListParameters
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -36,8 +36,10 @@ from .live_map_monitor import LiveMapMonitor
 from .process_group import ReferencePlannerProcess
 from .runtime_selection import (
     default_launcher_map_state_path,
+    follower_maps_directory,
     LauncherMapStateReader,
     MapSelection,
+    NormalMapHandoff,
     resolve_follower_waypoint,
     runtime_transition,
     RuntimeSelection,
@@ -50,6 +52,7 @@ _BASE_PARAMETER_NAMES = ('waypoint_file',)
 _ARRIVAL_PARAMETER_NAMES = (
     'elevator_arrival_map_file', 'elevator_arrival_waypoint_file',
 )
+_OPTIONAL_PARAMETER_NAMES = (*_ARRIVAL_PARAMETER_NAMES, 'maps_dir')
 
 
 def reference_state_qos() -> QoSProfile:
@@ -232,6 +235,13 @@ class ReferencePlannerAutoSupervisor(Node):
         self._parameter_identity = None
         self._parameter_request_names = _BASE_PARAMETER_NAMES
         self._map_override_status = None
+        self._normal_handoff = NormalMapHandoff()
+        self._normal_map_directory = None
+        self._normal_map_selection = None
+        self._normal_handoff_verified = False
+        self._map_switch_log_subscription = self.create_subscription(
+            Log, '/rosout', self._on_map_switch_log, 100,
+        )
         self._next_parameter_query_at = monotonic()
         self._next_process_retry_at = monotonic()
         self._planner_started_at = None
@@ -311,6 +321,36 @@ class ReferencePlannerAutoSupervisor(Node):
             raise ValueError(f'{name} must be finite and positive')
         return value
 
+    def _on_map_switch_log(self, message: Log) -> None:
+        """Bind a normal Renya LoadMap handoff independently of Launcher2."""
+        handoff = getattr(self, '_normal_handoff', None)
+        if handoff is None:
+            self._normal_handoff = handoff = NormalMapHandoff()
+        previous = self._last_verified_selection or self._active_selection
+        now_ns = self.get_clock().now().nanoseconds
+        event = handoff.observe(
+            message, now_ns, self._follower_node_name,
+            None if previous is None else previous.waypoint_selection.route,
+            self._normal_map_directory,
+        )
+        if not event:
+            return
+        self._normal_map_selection = None
+        self._normal_handoff_verified = False
+        if event == 'ready':
+            try:
+                keepout = resolve_keepout_selection(handoff.committed.map_yaml)
+                self._normal_map_selection = MapSelection(
+                    self._map_reader.state_path.resolve(), keepout,
+                )
+            except (OSError, ValueError) as error:
+                self.get_logger().warning(f'normal_map_selection_invalid {error}')
+        elif event == 'reload':
+            self._next_parameter_query_at = monotonic()
+            self._clear_follower('waiting_for_follower_route_after_map_change')
+        else:
+            self._reconcile(None, 'waiting_for_follower_route_after_map_change')
+
     def _follower_callback(self, message: WaypointFollowerState) -> None:
         try:
             snapshot = FollowerSnapshot.from_message(message)
@@ -386,7 +426,7 @@ class ReferencePlannerAutoSupervisor(Node):
                 )
                 return
             request = ListParameters.Request()
-            request.prefixes = list(_ARRIVAL_PARAMETER_NAMES)
+            request.prefixes = list(_OPTIONAL_PARAMETER_NAMES)
             request.depth = 1
             future = list_service.call_async(request)
             self._parameter_future = future
@@ -422,7 +462,7 @@ class ReferencePlannerAutoSupervisor(Node):
             return
         requested = list(_BASE_PARAMETER_NAMES)
         requested.extend(
-            name for name in _ARRIVAL_PARAMETER_NAMES if name in names
+            name for name in _OPTIONAL_PARAMETER_NAMES if name in names
         )
         ReferencePlannerAutoSupervisor._start_parameter_get(
             self, expected_identity, tuple(requested)
@@ -494,6 +534,9 @@ class ReferencePlannerAutoSupervisor(Node):
             )
             return
         parameters = dict(zip(requested_names, values))
+        waypoint_file = FilePath(parameters['waypoint_file'].string_value).expanduser()
+        if waypoint_file.is_absolute():
+            self._normal_map_directory = follower_maps_directory(parameters, waypoint_file)
         normal = resolve_follower_waypoint(
             parameters['waypoint_file'].string_value, follower
         )
@@ -541,6 +584,62 @@ class ReferencePlannerAutoSupervisor(Node):
         # A live-map mismatch must prevent publishing a selection, not prevent
         # the read-only discovery of the new route/map pair needed to resolve it.
         # The subsequent live-map/route guards remain authoritative.
+        handoff = getattr(self, '_normal_handoff', None)
+        if handoff is not None and handoff.blocked:
+            return None, 'waiting_for_follower_route_after_map_change'
+        committed = None if handoff is None else handoff.committed
+        follower = self._follower
+        if committed is not None and (
+            not self._normal_handoff_verified
+            or follower is None or follower.route_sha256 == committed.route.sha256
+        ):
+            selected = self._normal_map_selection
+            monitor = self._live_map_monitor
+            if selected is None or monitor.source_ns < committed.start_ns:
+                return None, 'waiting_for_launcher_selection_after_live_map_change'
+            mismatch = monitor.selection_reason(selected.keepout.map_signature)
+            if mismatch:
+                return None, mismatch
+            now_ns = self.get_clock().now().nanoseconds
+            if follower is None or self._follower_received_at is None:
+                return None, ('waiting_for_follower_state' if self._normal_handoff_verified
+                              else 'waiting_for_follower_route_after_map_change')
+            if follower.stamp_ns < committed.ready_ns:
+                return None, 'waiting_for_follower_route_after_map_change'
+            validation = validate_snapshot(
+                follower, committed.route, str(self.get_parameter('map_frame').value),
+                now_ns, self._follower_timeout,
+            )
+            if validation and validation != 'route_finished' and not validation.startswith(
+                ('reference_disallowed activity=', 'stale_state ')
+            ):
+                if not self._normal_handoff_verified:
+                    return None, 'waiting_for_follower_route_after_map_change'
+                return None, f'normal_map_follower_unavailable {validation}'
+            candidate = RuntimeSelection(selected, WaypointSelection(committed.route))
+            age = max(now - self._follower_received_at,
+                      (now_ns - follower.stamp_ns) / 1e9)
+            if age > self._follower_timeout:
+                if not self._normal_handoff_verified:
+                    return None, 'waiting_for_follower_route_after_map_change'
+                # Keep the child only while the verified map/route still
+                # matches. Reconcile invalidates the public path in grace.
+                active = self._active_selection
+                if (age <= self._follower_timeout + self._follower_process_grace
+                        and self._process.running and active is not None
+                        and active.identity == candidate.identity):
+                    return None, f'follower_state_stale_grace age_sec={age:.3f}'
+                reason = f'follower_state_stale age_sec={age:.3f}'
+                self._clear_follower(reason)
+                return None, reason
+            if not self._normal_handoff_verified and validation not in ('', 'route_finished'):
+                return None, 'waiting_for_follower_route_after_map_change'
+            desired, reason = self._guard_map_route_transition(candidate)
+            if desired is not None:
+                self._normal_handoff_verified = True
+            return ReferencePlannerAutoSupervisor._guard_completed_route(
+                self, desired, reason,
+            )
         if (self._follower is not None
                 and self._follower_received_at is not None
                 and 0.0 <= now - self._follower_received_at <= self._follower_timeout
@@ -599,6 +698,19 @@ class ReferencePlannerAutoSupervisor(Node):
             map_status.value, self._waypoint_status.value
         )
         desired, reason = self._guard_map_route_transition(candidate)
+        desired, reason = ReferencePlannerAutoSupervisor._guard_completed_route(
+            self, desired, reason,
+        )
+        if desired is not None and committed is not None:
+            # A different map/route has now passed the independent gates.
+            # Retire the earlier normal handoff so it cannot authorize a return.
+            handoff.committed = None
+            self._normal_map_selection = None
+            self._normal_handoff_verified = False
+        return desired, reason
+
+    def _guard_completed_route(self, desired, reason):
+        """Share the normal completion gate with internally selected routes."""
         if desired is None:
             return desired, reason
         follower = self._follower
@@ -941,6 +1053,14 @@ class ReferencePlannerAutoSupervisor(Node):
                         message.next_waypoint_number, message.navigation_mode,
                         message.goal_generation, message.safe_section_end_index)
                     != follower.identity):
+                return
+            # For an internally switched route the source-stamp deadline can
+            # precede the receipt deadline when a heartbeat arrived late.
+            handoff = getattr(self, '_normal_handoff', None)
+            committed = None if handoff is None else handoff.committed
+            if (committed is not None and committed.route.sha256 == route.sha256
+                    and self.get_clock().now().nanoseconds - follower.stamp_ns
+                    > int(self._follower_timeout * 1e9)):
                 return
         self._path_publisher.publish(message.path)
         self._state_publisher.publish(message)

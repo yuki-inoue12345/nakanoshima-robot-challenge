@@ -32,6 +32,7 @@ from robotbase_waypoint_interfaces.msg import WaypointFollowerState
 from .legacy_compatibility import resolve_legacy_progress
 from .legacy_completion import LegacyCompletionGate
 from .route import load_route
+from .runtime_selection import follower_maps_directory, NormalMapHandoff
 
 
 _ACTIVE_STATUSES = {
@@ -48,6 +49,7 @@ _BASE_PARAMETER_NAMES = ('waypoint_file', 'navigation_mode', 'map_frame')
 _ARRIVAL_PARAMETER_NAMES = (
     'elevator_arrival_map_file', 'elevator_arrival_waypoint_file',
 )
+_OPTIONAL_PARAMETER_NAMES = (*_ARRIVAL_PARAMETER_NAMES, 'maps_dir')
 
 
 def next_goal_generation(previous: int) -> int:
@@ -122,6 +124,8 @@ class LegacyFollowerBridge(Node):
         self._route = None
         self._base_route = None
         self._base_route_path = None
+        self._normal_handoff = NormalMapHandoff()
+        self._normal_map_directory = None
         self._arrival_route = None
         self._arrival_map_path = None
         self._arrival_selected = False
@@ -293,14 +297,14 @@ class LegacyFollowerBridge(Node):
         if list_service is None:
             future = self._parameter_client.list_parameters(
                 prefixes=[
-                    'reference_state_topic', *_ARRIVAL_PARAMETER_NAMES,
+                    'reference_state_topic', *_OPTIONAL_PARAMETER_NAMES,
                 ],
                 depth=1,
             )
         else:
             request = ListParameters.Request()
             request.prefixes = [
-                'reference_state_topic', *_ARRIVAL_PARAMETER_NAMES,
+                'reference_state_topic', *_OPTIONAL_PARAMETER_NAMES,
             ]
             request.depth = 1
             future = list_service.call_async(request)
@@ -335,7 +339,7 @@ class LegacyFollowerBridge(Node):
         self._modern_follower = False
         request_names = list(_BASE_PARAMETER_NAMES)
         request_names.extend(
-            name for name in _ARRIVAL_PARAMETER_NAMES if name in names
+            name for name in _OPTIONAL_PARAMETER_NAMES if name in names
         )
         try:
             get_service = getattr(self, '_parameter_get_service', None)
@@ -460,6 +464,14 @@ class LegacyFollowerBridge(Node):
             self._arrival_ready_stamp = None
             self._arrival_start = None
             self._arrival_commit_configuration = None
+        normal = getattr(self, '_normal_handoff', None)
+        if normal is not None:
+            directory = follower_maps_directory(parameters, route.path)
+            if (base_changed or (self._normal_map_directory is not None
+                                 and self._normal_map_directory != directory)):
+                normal.blocked = normal.blocked or normal.committed is not None
+                normal.pending = normal.committed = None
+            self._normal_map_directory = directory
         configuration = None if arrival_route is None else (
             route.path, route.sha256, mode, frame,
             arrival_route.path, arrival_route.sha256,
@@ -488,6 +500,8 @@ class LegacyFollowerBridge(Node):
             and arrival_route is not None
             else route
         )
+        if normal is not None and normal.committed is not None:
+            selected_route = normal.committed.route
         identity = (selected_route.sha256, mode, frame)
         previous = None if self._route is None else (
             self._route.sha256,
@@ -607,6 +621,16 @@ class LegacyFollowerBridge(Node):
 
     def _on_plan(self, message: PathMessage) -> None:
         self._plan_sequence += 1
+        boundary = LegacyFollowerBridge._normal_goal_boundary(self)
+        if boundary:
+            stamp = getattr(message.header, 'stamp', None)
+            ns = 0 if stamp is None else stamp.sec * 10**9 + stamp.nanosec
+            goal_stamp = self._goal_start_stamps.get(self._navigation_mode, {}).get(
+                self._goal_uuid
+            )
+            if (ns <= boundary or goal_stamp is None
+                    or ns < round(goal_stamp * 1e9)):
+                return
         if not message.poses or str(message.header.frame_id) != self._map_frame:
             self._plan_endpoint = None
             self._plan_received_at = None
@@ -671,6 +695,31 @@ class LegacyFollowerBridge(Node):
         )
         text = str(message.msg).strip()
         if fresh_follower_log:
+            normal = getattr(self, '_normal_handoff', None)
+            event = '' if normal is None else normal.observe(
+                message, nanoseconds, expected_name, self._route,
+                getattr(self, '_normal_map_directory', None),
+            )
+            if event == 'blocked':
+                if self._last_progress is not None:
+                    self._publish_state(
+                        self._last_progress, WaypointFollowerState.ACTIVITY_TRANSITIONING, False,
+                    )
+                self._reset_goal_binding('legacy_normal_map_waiting')
+            elif event == 'ready':
+                self._arrival_selected = False
+                self._arrival_start = None
+                self._route = normal.committed.route
+                self._reset_goal_binding('legacy_normal_map_route_verified')
+                goal, _reason = self._active_goal(now)
+                if goal is not None:
+                    self._goal_uuid = goal  # Also covers status delivered before rosout.
+            elif event == 'reload':
+                self._legacy_verified = False
+                self._follower_parameters_available = False
+                self._parameter_future = None
+                self._next_parameter_query = now
+                self._reset_goal_binding('legacy_normal_map_follower_reloaded')
             level = int(message.level)
             start = _ARRIVAL_START_LOG.fullmatch(text) if level == 20 else None
             loaded = level == 20 and _ROUTE_LOADED_LOG.fullmatch(text)
@@ -696,19 +745,23 @@ class LegacyFollowerBridge(Node):
                 elif start:
                     configuration = getattr(self, '_arrival_configuration', None)
                     base = getattr(self, '_base_route', None)
-                    if (configuration is not None and base is not None
+                    departure = (normal.committed.route if normal is not None
+                                 and normal.committed is not None else base)
+                    if (configuration is not None and departure is not None
                             and self._route is not None
-                            and self._route.sha256 == base.sha256
+                            and self._route.sha256 == departure.sha256
+                            and not (normal is not None and normal.blocked)
                             and not getattr(self, '_arrival_selected', False)
                             and getattr(self, '_legacy_verified', False)
                             and getattr(self, '_follower_parameters_available', False)
                             and any(w.number == int(start.group(1))
-                                    for w in base.waypoints)):
+                                    for w in departure.waypoints)):
                         self._arrival_start = (source_stamp, configuration)
                     else:
                         self._arrival_start = None
                 elif ready:
-                    self._select_arrival_route(source_stamp)
+                    if self._select_arrival_route(source_stamp) and normal is not None:
+                        normal.committed = None
         gate.observe_log(
             message.name,
             message.msg,
@@ -779,6 +832,11 @@ class LegacyFollowerBridge(Node):
             return None, reason
         if goal_uuid != self._goal_uuid:
             return None, 'waiting_for_goal_binding'
+        boundary = LegacyFollowerBridge._normal_goal_boundary(self)
+        if boundary:
+            goal_stamp = self._goal_start_stamps.get(self._navigation_mode, {}).get(goal_uuid)
+            if goal_stamp is None or round(goal_stamp * 1e9) <= boundary:
+                return None, 'legacy_goal_precedes_normal_map_commit'
         endpoint = self._plan_endpoint
         if endpoint is None or endpoint[2] < self._minimum_plan_sequence:
             return None, 'waiting_for_plan_after_nav2_goal_change'
@@ -812,6 +870,13 @@ class LegacyFollowerBridge(Node):
         except ValueError as error:
             return None, str(error)
         return progress, 'legacy_progress_verified'
+
+    def _normal_goal_boundary(self) -> int:
+        """Require new goals after a normal handoff or its Follower reload."""
+        handoff = getattr(self, '_normal_handoff', None)
+        if handoff is None:
+            return 0
+        return handoff.reload_ns if handoff.committed is None else handoff.committed.ready_ns
 
     def _publish_state(self, progress, activity: int, allowed: bool) -> None:
         if self._publisher is None or self._route is None or progress is None:
@@ -869,6 +934,9 @@ class LegacyFollowerBridge(Node):
         now = monotonic()
         self._query_parameters(now)
         if not self._legacy_verified or self._modern_follower:
+            return
+        normal = getattr(self, '_normal_handoff', None)
+        if normal is not None and normal.blocked:
             return
         completion_gate = getattr(self, '_completion_gate', None)
         if LegacyFollowerBridge._publish_completion_if_verified(self, now):

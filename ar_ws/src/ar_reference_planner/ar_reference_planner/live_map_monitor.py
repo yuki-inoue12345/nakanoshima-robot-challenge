@@ -86,10 +86,16 @@ class LiveMapMonitor:
         self.identity: LiveMapIdentity | None = None
         self.generation = 0
         self.reason = 'waiting_for_live_map'
+        self.source_ns = 0
+        self._latest_source_ns = 0
 
     def observe(self, message) -> tuple[bool, bool, str]:
         """Return ``(accepted, changed, reason)`` for one received sample."""
         try:
+            stamp = getattr(message.header, 'stamp', None)
+            ns = 0 if stamp is None else int(stamp.sec) * 10**9 + int(stamp.nanosec)
+            if ns > 0 and ns < self._latest_source_ns:
+                return True, False, 'live_map_out_of_order'
             identity = LiveMapIdentity.from_message(
                 message, self.expected_frame
             )
@@ -102,6 +108,8 @@ class LiveMapMonitor:
         if changed:
             self.identity = identity
             self.generation += 1
+        self.source_ns = max(ns, 0)
+        self._latest_source_ns = max(self._latest_source_ns, ns)
         self.reason = 'live_map_observed'
         return True, changed, self.reason
 

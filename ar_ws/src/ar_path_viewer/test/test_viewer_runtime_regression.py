@@ -1147,6 +1147,51 @@ def test_map_selection_detects_missed_invalid_epoch():
     assert not fake._map_transition_pending
 
 
+def test_consecutive_map_epochs_preserve_odometry_and_reject_old_inputs():
+    """Resume a second route change in the opposite DDS delivery order."""
+    fake = make_viewer()
+    fake._reference_enabled = True
+    fake._reference_gate = ReferencePathGate(clock=lambda: 10.0)
+    fake._map_selection_subscription = object()
+    now = [100.]
+    fake._ros_now_sec = lambda: now[0]
+    node = viewer_node.ArPathViewerNode
+    node._on_reference_follower_state(fake, reference_follower_message())
+    fake._session_distance_meter.observe(0., 0., 1.)
+    fake._session_distance_meter.observe(.1, 0., 1.1)
+    fake._session_distance_meter.observe(.2, 0., 1.2)
+    assert fake._session_distance_meter.total_m() == pytest.approx(.2)
+    started = fake._mission_started_monotonic
+
+    for epoch, (route, follower_first) in enumerate((('b', False), ('c', True)), 2):
+        start = now[0]
+        invalid = reference_path_message((), stamp=start, valid=False)
+        invalid.planner_generation = epoch
+        node._on_map_selection_state(fake, invalid)
+        assert fake._map_transition_pending
+        ready = reference_path_message((), stamp=start + .2, route=route * 64)
+        ready.planner_generation = epoch
+        new = reference_follower_message(route=route * 64, stamp=start + .3,
+                                         generation=epoch + 4)
+        now[0] += .4
+        if follower_first:
+            node._on_reference_follower_state(fake, new)
+            assert fake._map_transition_pending
+            node._on_map_selection_state(fake, ready)
+        else:
+            node._on_map_selection_state(fake, ready)
+            assert fake._map_transition_pending
+            node._on_reference_follower_state(fake, new)
+        assert not fake._map_transition_pending
+        assert fake._autonomous_session_identity == (route * 64, 8)
+        assert fake._session_distance_meter.total_m() == pytest.approx(.2)
+        assert fake._mission_started_monotonic == started
+        node._on_map_selection_state(fake, invalid)
+        assert not fake._map_transition_pending
+        assert not node._map_data_allowed(fake, start + .1)
+        assert node._map_data_allowed(fake, start + .3)
+
+
 def test_first_route_during_map_wait_starts_a_new_odom_session():
     fake = make_viewer()
     fake._operation_mode = 'autonomous'
