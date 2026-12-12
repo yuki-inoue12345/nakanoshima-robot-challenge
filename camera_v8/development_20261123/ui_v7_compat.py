@@ -10,11 +10,14 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 from importlib.machinery import SourceFileLoader
+import json
 import os
+import re
 import signal
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from v8_ui_routes import (
     V8RoutingError, build_live_search_command,
@@ -26,6 +29,10 @@ V7_DIR = REPO / 'camera_v7' / 'development_20261019'
 V7_SOURCE = V7_DIR / 'daikoudai_v7.py.new'
 V8_ENGINE = HERE / 'daikoudai_v8.py'
 EXPECTED_V7_SHA256 = '720a2968563cf58b0a972f9034dc10747b430582ef12c6f9af2b41c7cfaf2ee9'
+VIDEO_RESULT_LINE = re.compile(
+    r'found: (?:True|False) / decision: \w+ / score: (?:None|[0-9.]+)'
+    r' / status: (?P<status>[A-Z_]+) / stop_reason: (?P<stop>[A-Z_]+)'
+)
 
 
 def load_v7_ui():
@@ -56,8 +63,9 @@ def load_v7_ui():
     module.SIM_SCRIPT = V7_DIR / 'person_search_vlm_milestone2_v7.py'
     module.LAST_CONFIG_PATH = HERE / '.daikoudai_v8_target_ui_last.json'
     module.DEFAULT_UI_LOG_DIR = HERE / 'outputs' / 'ui_logs'
-    module.PERSON_SEARCH_FOUND_SOUND = V7_DIR / 'sounds' / 'zundamon_found.wav'
-    module.PERSON_SEARCH_NOT_FOUND_SOUND = V7_DIR / 'sounds' / 'zundamon_not_found.wav'
+    v8_result_sound = HERE / 'sounds' / 'person_found.wav'
+    module.PERSON_SEARCH_FOUND_SOUND = v8_result_sound
+    module.PERSON_SEARCH_NOT_FOUND_SOUND = v8_result_sound
     original_create = module.create_ui_log_file
 
     def create_v8_ui_log_file(*args, **kwargs):
@@ -129,6 +137,64 @@ class CameraV8PreservedUI(v7.Milestone2TargetUI):
         cfg = super().current_config()
         cfg['record_run_video'] = False
         return cfg
+
+    def handle_log_line(self, line, *, already_logged=False):
+        if 'mission_detail:' not in line:
+            video_result = VIDEO_RESULT_LINE.fullmatch(line)
+            if video_result is None:
+                return super().handle_log_line(line, already_logged=already_logged)
+        else:
+            video_result = None
+
+        if already_logged:
+            self._schedule_log_diagnostics_refresh()
+        else:
+            self.log(line)
+        if self.stop_requested or time.monotonic() < self.stop_notice_until:
+            return
+
+        if video_result is not None:
+            status = video_result['status']
+            if video_result['stop'] in {'EXTERNAL_STOP_REQUESTED', 'USER_CLOSED_SEARCH_WINDOW'}:
+                self.show_capture_notice('停止', kind='camera', duration_ms=900)
+                return
+        else:
+            try:
+                detail = json.loads(line.split('mission_detail:', 1)[1].strip())
+            except ValueError:
+                return
+            if not isinstance(detail, dict):
+                return
+            self.update_mission_status_from_detail(detail)
+            if detail.get('terminal') is False:
+                return
+            status = str(detail.get('status', '')).upper()
+
+        if status == 'FOUND_FRONT_PHOTO':
+            super().show_capture_notice('MS2成功', kind='done', duration_ms=1800)
+        elif status in {'NOT_FOUND', 'NOT_FOUND_OR_NOT_FRONT', 'FOUND_BUT_NOT_FRONT'}:
+            self.show_capture_notice('撮影！', kind='error', duration_ms=1800)
+        elif status == 'ERROR' or status.startswith('ERROR_'):
+            self.show_capture_notice('エラー', kind='error', duration_ms=1800)
+
+    def show_capture_notice(self, message='撮影完了', kind='done', duration_ms=2500):
+        if message in {'MS2成功', '未発見', '人物発見・正面NG'}:
+            # The inherited log parser also sees worker progress and history.
+            # Search popups are dispatched from the result records above.
+            return
+        if message != '撮影！':
+            return super().show_capture_notice(message, kind=kind, duration_ms=duration_ms)
+
+        # Let the hash-pinned V7 UI create the window so its red background,
+        # geometry, position, bell and duration stay unchanged.  V8 replaces
+        # only the visible text for an ordinary terminal search failure.
+        super().show_capture_notice(message, kind=kind, duration_ms=duration_ms)
+        if self.notice_window is None or not self.notice_window.winfo_exists():
+            return
+        self.notice_window.title('⚠撮影！')
+        for child in self.notice_window.winfo_children():
+            if isinstance(child, v7.tk.Label):
+                child.configure(text='⚠撮影！')
 
     def ros_command(self):
         cfg = self.current_config()

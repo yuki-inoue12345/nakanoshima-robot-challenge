@@ -15,11 +15,11 @@ class V8ResultSoundTests(unittest.TestCase):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        self.found = root / "zundamon_found.wav"
-        self.not_found = root / "zundamon_not_found.wav"
+        self.result_sound = root / "person_found.wav"
+        self.found = self.result_sound
+        self.not_found = self.result_sound
         self.player = root / "cvlc"
-        for f in (self.found, self.not_found):
-            f.write_bytes(b"RIFFdummy")
+        self.result_sound.write_bytes(b"RIFFdummy")
         self.player.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         self.player.chmod(0o755)
         for name, value in (
@@ -32,7 +32,7 @@ class V8ResultSoundTests(unittest.TestCase):
             self.addCleanup(p.stop)
         self.logger = Mock()
 
-    def test_found_plays_original_found_file(self):
+    def test_found_plays_v8_result_file(self):
         with patch("v8_result_sound.subprocess.Popen") as popen:
             self.assertTrue(sound.play_person_search_notification("FOUND_FRONT_PHOTO", self.logger))
             popen.assert_called_once()
@@ -40,7 +40,7 @@ class V8ResultSoundTests(unittest.TestCase):
             self.assertTrue(popen.call_args.kwargs["start_new_session"])
             self.assertTrue(popen.call_args.kwargs["close_fds"])
 
-    def test_not_found_plays_original_not_found_file(self):
+    def test_not_found_plays_same_v8_result_file(self):
         with patch("v8_result_sound.subprocess.Popen") as popen:
             self.assertTrue(sound.play_person_search_notification("NOT_FOUND_OR_NOT_FRONT", self.logger))
             popen.assert_called_once()
@@ -89,6 +89,16 @@ class V8ResultSoundTests(unittest.TestCase):
         self.assertEqual(script.count(call), 1)
         self.assertLess(script.index(publish), script.index(assign))
         self.assertLess(script.index(assign), script.index(call))
+
+    def test_backend_and_preserved_ui_configure_one_v8_sound(self):
+        result_script = (HERE / "v8_result_sound.py").read_text(encoding="utf-8")
+        ui_script = (HERE / "ui_v7_compat.py").read_text(encoding="utf-8")
+        self.assertIn('"sounds" / "person_found.wav"', result_script)
+        self.assertIn("HERE / 'sounds' / 'person_found.wav'", ui_script)
+        self.assertIn("PERSON_SEARCH_FOUND_SOUND = V8_PERSON_SEARCH_SOUND", result_script)
+        self.assertIn("PERSON_SEARCH_NOT_FOUND_SOUND = V8_PERSON_SEARCH_SOUND", result_script)
+        self.assertNotIn("zundamon_found.wav", ui_script)
+        self.assertNotIn("zundamon_not_found.wav", ui_script)
 
     def test_audio_module_never_opens_camera_or_publishes_navigation(self):
         script = (HERE / "v8_result_sound.py").read_text(encoding="utf-8")

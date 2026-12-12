@@ -290,7 +290,7 @@ class TargetImageInputTests(unittest.TestCase):
             (ROOT / "person_search_vlm_milestone2_v7.py").read_bytes()
         ).hexdigest()
         self.assertEqual(
-            "c5061b82ce2a8cfcc11b5b2bc51faeb3b19b1d0e9591349829e50df7ae675d89",
+            "231181b6f6c769a0cc1c9db4f7df218c744da27b3829dd71ba39948031e5d619",
             digest,
         )
 

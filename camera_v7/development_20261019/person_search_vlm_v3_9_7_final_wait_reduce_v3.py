@@ -249,6 +249,11 @@ def normalize_token(value: Any) -> str:
     v = v.replace(" ", "_").replace("-", "_")
     aliases = {
         "grey": "gray",
+        # Gemma may spell the same dark-blue colour with a separator or as one
+        # word.  Canonicalise it before enum validation so valid confidence is
+        # preserved instead of degrading the observation to unknown/low.
+        "dark_blue": "navy",
+        "darkblue": "navy",
         "light_blue": "light_blue",
         "lightblue": "light_blue",
         "tshirt": "t_shirt",

@@ -1,7 +1,11 @@
 """Hardware-free V7-layout V8 UI routing tests."""
 import ast
+import json
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
+
+import ui_v7_compat as compat
 
 from v8_ui_routes import (
     V8RoutingError, build_live_search_command, choose_photo_preview_mode,
@@ -66,6 +70,50 @@ class V8UISafetyTests(unittest.TestCase):
         self.assertIn('class CameraV8PreservedUI(v7.Milestone2TargetUI)', src)
         self.assertNotIn('VideoCapture(', src)
         self.assertNotIn('VideoWriter(', src)
+
+    def test_result_notices_use_top_level_status_and_replace_the_whole_label(self):
+        app = compat.CameraV8PreservedUI.__new__(compat.CameraV8PreservedUI)
+        app.stop_requested = False
+        app.stop_notice_until = 0.0
+        app.log = Mock()
+        app.update_mission_status_from_detail = Mock()
+        label = Mock(spec=compat.v7.tk.Label)
+        app.notice_window = Mock()
+        app.notice_window.winfo_children.return_value = [label]
+        cases = (
+            ('NOT_FOUND_OR_NOT_FRONT', True, '撮影！', 'error'),
+            ('FOUND_FRONT_PHOTO', True, 'MS2成功', 'done'),
+            ('ERROR_BUSY_CONFLICT', True, 'エラー', 'error'),
+            ('ERROR', True, 'エラー', 'error'),
+            ('BUSY', False, None, None),
+        )
+        with patch.object(compat.v7.Milestone2TargetUI, 'show_capture_notice') as parent:
+            for status, terminal, message, kind in cases:
+                with self.subTest(status=status):
+                    parent.reset_mock()
+                    label.reset_mock()
+                    record = {'status': status, 'terminal': terminal,
+                              'status_before_busy_conflict': 'NOT_FOUND_OR_NOT_FRONT',
+                              'target_A': {'status': 'FOUND_FRONT_PHOTO'}}
+                    app.handle_log_line('mission_detail:' + json.dumps(record))
+                    app.update_mission_status_from_detail.assert_called_with(record)
+                    if message is None:
+                        parent.assert_not_called()
+                    else:
+                        parent.assert_called_once_with(message, kind=kind, duration_ms=1800)
+                    if message == '撮影！':
+                        label.configure.assert_called_once_with(text='⚠撮影！')
+                        app.notice_window.title.assert_called_once_with('⚠撮影！')
+                    else:
+                        label.configure.assert_not_called()
+
+            parent.reset_mock()
+            app.handle_log_line('old evidence: NOT_FOUND_OR_NOT_FRONT')
+            app.handle_log_line('found: False / decision: not_found / score: None')
+            parent.assert_not_called()
+            app.handle_log_line('found: False / decision: not_found / score: None'
+                                ' / status: NOT_FOUND / stop_reason: EXTERNAL_STOP_REQUESTED')
+            parent.assert_called_once_with('停止', kind='camera', duration_ms=900)
 
     def test_actual_worker_state_is_published_for_ar_ui_only(self):
         src = (HERE / 'daikoudai_v8.py').read_text(encoding='utf-8')

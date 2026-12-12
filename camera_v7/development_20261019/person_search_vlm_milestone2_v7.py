@@ -355,7 +355,7 @@ VLM_EVAL_REQUIRED_FAILURE = "REQUIRED_FAILURE"
 
 
 class SearchDeadlineReached(RuntimeError):
-    """Normal camera-search deadline reached before starting a new VLM call."""
+    """The search can no longer request or accept recognition evidence."""
 
 
 class SearchStopRequested(RuntimeError):
@@ -368,15 +368,36 @@ def remaining_search_time(deadline_mono: Optional[float]) -> Optional[float]:
     return float(deadline_mono) - time.monotonic()
 
 
+def check_search_deadline(deadline_mono: Optional[float]) -> Optional[float]:
+    remaining = remaining_search_time(deadline_mono)
+    if remaining is not None and remaining <= 0.0:
+        raise SearchDeadlineReached("search recognition deadline reached")
+    return remaining
+
+
+class SearchVlmBudget:
+    """One budget for all model requests issued by a search."""
+
+    def __init__(self, configured_limit: int) -> None:
+        self.limit = min(configured_limit, 6) if configured_limit > 0 else 6
+        self.count = 0
+
+    def allows(self, requests: int = 1) -> bool:
+        return self.count + requests <= self.limit
+
+    def charge(self) -> None:
+        if not self.allows():
+            raise RuntimeError("search VLM budget exhausted before dispatch")
+        self.count += 1
+
+
 def vlm_timeout_with_deadline(requested_timeout: Any, deadline_mono: Optional[float]) -> float:
     try:
         requested = float(requested_timeout)
     except (TypeError, ValueError):
         requested = 0.0
-    remaining = remaining_search_time(deadline_mono)
+    remaining = check_search_deadline(deadline_mono)
     if remaining is not None:
-        if remaining <= 0.0:
-            raise SearchDeadlineReached("camera search deadline reached before VLM call")
         if requested <= 0.0:
             return remaining
         return min(requested, remaining)
@@ -393,14 +414,20 @@ def call_lmstudio_json_with_deadline(
     timeout_sec: Any,
     max_tokens: int,
     kind: str,
+    budget: Optional[SearchVlmBudget] = None,
 ) -> Dict[str, Any]:
-    clipped_timeout = vlm_timeout_with_deadline(timeout_sec, deadline_mono)
+    check_search_deadline(deadline_mono)
     if stop_requested():
         raise SearchStopRequested("external stop requested before VLM call")
     completed: "queue.Queue[Tuple[bool, Any]]" = queue.Queue(maxsize=1)
 
     def request_worker() -> None:
         try:
+            if stop_requested():
+                raise SearchStopRequested("external stop requested before VLM dispatch")
+            clipped_timeout = vlm_timeout_with_deadline(timeout_sec, deadline_mono)
+            if budget is not None:
+                budget.charge()
             result = base.call_lmstudio_json(
                 image_path=image_path,
                 prompt=prompt,
@@ -438,10 +465,15 @@ def call_lmstudio_json_with_deadline(
     while True:
         if stop_requested():
             raise SearchStopRequested("external stop requested during VLM call")
+        remaining = check_search_deadline(deadline_mono)
+        wait_sec = min(0.05, remaining) if remaining is not None else 0.05
         try:
-            succeeded, value = completed.get(timeout=0.05)
+            succeeded, value = completed.get(timeout=wait_sec)
         except queue.Empty:
             continue
+        check_search_deadline(deadline_mono)
+        if stop_requested():
+            raise SearchStopRequested("external stop requested during VLM call")
         if succeeded:
             return value
         raise value
@@ -1579,7 +1611,7 @@ def distinct_evidence_rejections(target: Dict[str, Any], person_result: Dict[str
 
 
 def distinct_target_rescue_policy(candidate: Dict[str, Any], target: Dict[str, Any], args: argparse.Namespace) -> Dict[str, Any]:
-    """Eligibility for one normal-budget retry, never acceptance itself."""
+    """Eligibility for one lower-context retry, never acceptance itself."""
     person = candidate.get("person_result") or {}
     par = person.get("par_attributes") or {}
     reasons = distinct_evidence_rejections(target, person)
@@ -1636,7 +1668,7 @@ def distinct_target_rescue_policy(candidate: Dict[str, Any], target: Dict[str, A
         ),
         "rescue_branch": "solid_direct_upper" if solid_upper_match else "distinct_pattern",
         "evidence_gate_reasons": reasons,
-        "next_action": "retry_compact_lower_context_vlm_within_existing_budget" if eligible else "normal_search",
+        "next_action": "retry_compact_lower_context_vlm_within_total_search_budget" if eligible else "normal_search",
     }
 
 
@@ -2930,6 +2962,7 @@ def call_person_vlm_for_candidate(
     deadline_mono: Optional[float] = None,
     rescue_context: Optional[Dict[str, Any]] = None,
     request_index: int = 0,
+    budget: Optional[SearchVlmBudget] = None,
 ) -> Dict[str, Any]:
     bbox = tuple(int(v) for v in det["bbox"])
     raw_person_crop, crop_box = base.crop_person(
@@ -2948,12 +2981,13 @@ def call_person_vlm_for_candidate(
         and isinstance(rescue_context.get("primary_candidate"), dict)
         else None
     )
-    rescue_used = bool(
-        rescue_context
-        and rescue_context.get("eligible")
+    rescue_used = rescue_context is not None
+    if rescue_used and not (
+        rescue_context.get("eligible")
         and primary_candidate
         and distinct_target_rescue_policy(primary_candidate, target, args).get("eligible")
-    )
+    ):
+        raise ValueError("invalid rescue context; no normal VLM retry was authorized")
     vlm_image_path = candidate_crop_path
     if rescue_used:
         person_prompt = LOWER_RESCUE_PROMPT
@@ -2979,6 +3013,7 @@ def call_person_vlm_for_candidate(
         timeout_sec=args.lmstudio_timeout,
         max_tokens=args.person_max_tokens,
         kind="lower_rescue" if rescue_used else "person",
+        budget=budget,
     )
 
     lower_rescue_gate: Optional[Dict[str, Any]] = None
@@ -3033,6 +3068,7 @@ def call_person_vlm_for_candidate(
                 timeout_sec=args.lmstudio_timeout,
                 max_tokens=args.items_max_tokens,
                 kind="items",
+                budget=budget,
             )
             vlm_evaluations["items"] = classify_vlm_evaluation(items_result, required=True)
 
@@ -3209,6 +3245,7 @@ def call_mannequin_full_frame_fallback(
     dirs: Dict[str, Path],
     args: argparse.Namespace,
     deadline_mono: Optional[float] = None,
+    budget: Optional[SearchVlmBudget] = None,
 ) -> Dict[str, Any]:
     frame_path = dirs["crops"] / f"mannequin_fallback_full_frame{frame_count:06d}.jpg"
     cv2.imwrite(str(frame_path), frame, [cv2.IMWRITE_JPEG_QUALITY, args.jpeg_quality])
@@ -3222,6 +3259,7 @@ def call_mannequin_full_frame_fallback(
         timeout_sec=args.lmstudio_timeout,
         max_tokens=max(int(args.person_max_tokens), 420),
         kind="mannequin_full_frame",
+        budget=budget,
     )
     evaluation_state = classify_vlm_evaluation(raw, required=True)
     evaluation = {
@@ -3295,6 +3333,7 @@ def call_mannequin_full_frame_fallback(
             timeout_sec=args.lmstudio_timeout,
             max_tokens=args.items_max_tokens,
             kind="items",
+            budget=budget,
         )
         vlm_evaluations["items"] = classify_vlm_evaluation(items_result, required=True)
 
@@ -3595,6 +3634,7 @@ def call_front_photo_vlm(
     args: argparse.Namespace,
     *,
     deadline_mono: Optional[float] = None,
+    budget: Optional[SearchVlmBudget] = None,
 ) -> Dict[str, Any]:
     fast_result = build_fast_front_photo_result(candidate, args)
     if fast_result is not None and not bool(fast_result.get("requires_front_vlm", False)):
@@ -3616,6 +3656,7 @@ def call_front_photo_vlm(
         timeout_sec=args.front_vlm_timeout or args.lmstudio_timeout,
         max_tokens=args.front_max_tokens,
         kind="front_photo",
+        budget=budget,
     )
     front_result = normalize_front_photo_json(raw)
     front_result["vlm_evaluation"] = classify_vlm_evaluation(raw, required=True)
@@ -4237,10 +4278,36 @@ def should_send_to_vlm(memory: Dict[str, Any], args: argparse.Namespace) -> Tupl
 
 def should_allow_person_vlm_attempt(memory: Dict[str, Any], args: argparse.Namespace, time_sec: float) -> Tuple[bool, str]:
     call_count = int(memory.get("person_vlm_call_count", 0) or 0)
-    max_per_memory = max(1, int(getattr(args, "max_person_vlm_calls_per_memory", 1)))
+    max_per_memory = min(2, max(1, int(getattr(args, "max_person_vlm_calls_per_memory", 1))))
     if call_count <= 0:
         return True, "first_attempt"
     if call_count >= max_per_memory:
+        pending_rescue = memory.get("pending_distinct_rescue")
+        pending_policy = (
+            pending_rescue.get("policy")
+            if isinstance(pending_rescue, dict)
+            and isinstance(pending_rescue.get("policy"), dict)
+            else {}
+        )
+        evidence_reasons = pending_policy.get("evidence_gate_reasons", [])
+        supplemental_rescue_available = bool(
+            call_count == max_per_memory
+            and getattr(args, "enable_distinct_target_rescue", True)
+            and isinstance(pending_rescue, dict)
+            and pending_rescue.get("eligible") is True
+            and pending_policy.get("eligible") is True
+            and not memory.get("distinct_rescue_attempted")
+            and int(memory.get("distinct_rescue_vlm_call_count", 0) or 0) < 1
+            and not any(
+                str(reason).startswith("high_confidence_contradiction:")
+                for reason in evidence_reasons
+            )
+        )
+        if supplemental_rescue_available:
+            # This is the one conditional lower-context observation.  It does
+            # not increase the normal per-memory allowance; the search-wide
+            # max_total_vlm_calls check still runs immediately after this gate.
+            return True, "distinct_target_rescue_after_normal_limit"
         return False, f"max_per_memory_{max_per_memory}"
 
     last_decision = str(memory.get("decision", "unknown") or "unknown")
@@ -4260,6 +4327,18 @@ def should_allow_person_vlm_attempt(memory: Dict[str, Any], args: argparse.Names
         return False, f"retry_quality_gain_below_{min_gain:.2f}"
 
     return True, f"retry_after_{last_decision}"
+
+
+def record_person_vlm_attempt(memory: Dict[str, Any], candidate: Dict[str, Any]) -> None:
+    """Count a supplemental rescue separately from normal per-memory calls."""
+    if candidate.get("distinct_target_rescue", {}).get("attempted"):
+        memory["distinct_rescue_vlm_call_count"] = int(
+            memory.get("distinct_rescue_vlm_call_count", 0) or 0
+        ) + 1
+        return
+    memory["person_vlm_call_count"] = int(
+        memory.get("person_vlm_call_count", 0) or 0
+    ) + 1
 
 
 def init_search_window(
@@ -4499,7 +4578,9 @@ def run_milestone2_search(
     track_seen_counts: Dict[int, int] = {}
     next_memory_id = 1
     used_vlm_memory_ids = set()
-    vlm_call_count = 0
+    vlm_budget = SearchVlmBudget(int(args.max_total_vlm_calls))
+    items_required = base.should_run_items(target)
+    full_evaluation_cost = 2 if items_required else 1
     vlm_skip_reason_counts: Dict[str, int] = {}
     vlm_send_reason_counts: Dict[str, int] = {}
     vlm_send_candidate_count = 0
@@ -4538,14 +4619,15 @@ def run_milestone2_search(
     mannequin_fallback_success_count = 0
     last_mannequin_fallback_time = -1e9
     stop_reason = "SEARCH_WINDOW_ENDED"
-    camera_started_mono = time.monotonic()
-    search_deadline_mono: Optional[float] = None
-    if input_mode == "camera":
-        if search_until_found:
-            if max_search_runtime_sec > 0.0:
-                search_deadline_mono = camera_started_mono + max_search_runtime_sec
-        else:
-            search_deadline_mono = camera_started_mono + max(0.1, float(args.search_duration_sec))
+    # Start the recognition window after input/model setup. Video also keeps
+    # its media-time window; wall time is measured independently.
+    search_started_mono = time.monotonic()
+    wall_limit_sec = max_search_runtime_sec if search_until_found else max(
+        0.1, float(args.search_duration_sec)
+    )
+    search_deadline_mono = (
+        search_started_mono + wall_limit_sec if wall_limit_sec > 0.0 else None
+    )
     live_frame_count = 0
     camera_read_fail_count = 0
     vlm_health: Dict[str, Dict[str, int]] = {}
@@ -4586,8 +4668,9 @@ def run_milestone2_search(
             "accepted": reliability_ok,
             "reasons": reliability_reasons,
         }
-        if not reliability_ok:
+        if not reliability_ok or not operational_candidate_ok(candidate):
             return False
+        check_search_deadline(search_deadline_mono)
         cand_time = float(candidate.get("time_sec", 0.0) or 0.0)
         candidate["time_to_front_photo_sec"] = round(cand_time - searched_from_sec, 3)
         candidate["ms2_photo_quality_score"] = ms2_photo_quality_score(candidate)
@@ -4598,6 +4681,15 @@ def run_milestone2_search(
         front_photo_candidates.append(candidate)
         best_front_photo_candidate = better_ms2_candidate(best_front_photo_candidate, candidate)
         return True
+
+    def operational_candidate_ok(candidate: Dict[str, Any]) -> bool:
+        if candidate_required_vlm_failures(candidate):
+            return False
+        return not items_required or (
+            (candidate.get("vlm_evaluations") or {}).get("items") == VLM_EVAL_OK
+            and isinstance(candidate.get("items_result"), dict)
+            and bool(candidate["items_result"])
+        )
 
     def save_best_front_photo(reason: str) -> None:
         nonlocal found_result, stop_reason, best_photo_selected_reason
@@ -4643,10 +4735,7 @@ def run_milestone2_search(
             if stop_requested():
                 stop_reason = "EXTERNAL_STOP_REQUESTED"
                 break
-            remaining = remaining_search_time(search_deadline_mono)
-            if remaining is not None and remaining <= 0.0:
-                stop_reason = "SEARCH_DEADLINE_REACHED"
-                break
+            check_search_deadline(search_deadline_mono)
             if first_read_pending:
                 log_search_stage("first_read_begin")
             ok, frame = cap.read()
@@ -4655,6 +4744,7 @@ def run_milestone2_search(
                     "first_read_done", ok=bool(ok and frame is not None)
                 )
                 first_read_pending = False
+            check_search_deadline(search_deadline_mono)
             if not ok:
                 if input_mode == "camera":
                     camera_read_fail_count += 1
@@ -4672,13 +4762,7 @@ def run_milestone2_search(
             if input_mode == "camera":
                 live_frame_count += 1
                 frame_count = live_frame_count
-                time_sec = time.monotonic() - camera_started_mono
-                if search_until_found and max_search_runtime_sec > 0.0 and time_sec > max_search_runtime_sec:
-                    stop_reason = "MAX_SEARCH_RUNTIME_REACHED"
-                    break
-                if not search_until_found and time_sec > max(0.1, float(args.search_duration_sec)):
-                    stop_reason = "SEARCH_WINDOW_ENDED"
-                    break
+                time_sec = time.monotonic() - search_started_mono
             else:
                 frame_count = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
                 time_sec = frame_count / fps if fps > 0 else 0.0
@@ -4699,7 +4783,7 @@ def run_milestone2_search(
                         preview_manager=preview_manager,
                         frame_count=frame_count,
                         time_sec=time_sec,
-                        vlm_call_count=vlm_call_count,
+                        vlm_call_count=vlm_budget.count,
                         front_vlm_call_count=front_vlm_call_count,
                         last_vlm_skip_reason=last_vlm_skip_reason,
                     )
@@ -4796,6 +4880,7 @@ def run_milestone2_search(
                     args.continue_after_not_front
                     and memory_id in accepted_candidates_by_memory
                     and args.check_front_view
+                    and vlm_budget.allows()
                     and call_budget_available(front_vlm_call_count, args.max_front_vlm_calls)
                 ):
                     last_t = float(front_last_checked_time.get(memory_id, -1e9))
@@ -4825,7 +4910,9 @@ def run_milestone2_search(
                                 retry_candidate,
                                 args,
                                 deadline_mono=search_deadline_mono,
+                                budget=vlm_budget,
                             )
+                            check_search_deadline(search_deadline_mono)
                             record_front_check(retry_candidate["front_result"])
                             front_retry_count += 1
                             front_check_counts_by_memory[memory_id] = checked_count + 1
@@ -4850,7 +4937,7 @@ def run_milestone2_search(
                     vlm_attempt_skip_reason_counts[attempt_reason] = vlm_attempt_skip_reason_counts.get(attempt_reason, 0) + 1
                     last_vlm_skip_reason = attempt_reason
                     continue
-                if not call_budget_available(vlm_call_count, args.max_total_vlm_calls):
+                if not vlm_budget.allows():
                     reason = "max_total_vlm_calls_reached"
                     vlm_skip_reason_counts[reason] = vlm_skip_reason_counts.get(reason, 0) + 1
                     last_vlm_skip_reason = reason
@@ -4860,11 +4947,8 @@ def run_milestone2_search(
                     vlm_skip_reason_counts[_reason] = vlm_skip_reason_counts.get(_reason, 0) + 1
                     last_vlm_skip_reason = _reason
                     continue
-                vlm_send_candidate_count += 1
                 if int(memory.get("person_vlm_call_count", 0) or 0) > 0:
-                    vlm_retry_count += 1
                     _reason = f"{attempt_reason}:{_reason}"
-                vlm_send_reason_counts[_reason] = vlm_send_reason_counts.get(_reason, 0) + 1
 
                 best_det = dict(memory.get("best_vlm_det") or det)
                 best_frame = memory.get("best_vlm_frame") if isinstance(memory.get("best_vlm_frame"), np.ndarray) else frame
@@ -4877,6 +4961,7 @@ def run_milestone2_search(
                 candidate = None
                 if (
                     bool(getattr(args, "use_fast_heuristic_person_match", False))
+                    and not items_required
                     and int(memory.get("person_vlm_call_count", 0) or 0) == 0
                     and fast_heuristic_allowed_for_target(target, args)
                 ):
@@ -4916,22 +5001,47 @@ def run_milestone2_search(
                         )
 
                 if candidate is None:
+                    rescue_context = memory.get("pending_distinct_rescue")
+                    solid_rescue = False
+                    if rescue_context is not None:
+                        primary = rescue_context.get("primary_candidate") or {}
+                        policy = distinct_target_rescue_policy(primary, target, args)
+                        solid_rescue = policy.get("rescue_branch") == "solid_direct_upper"
+                        if (
+                            not rescue_context.get("eligible")
+                            or not policy["eligible"]
+                            or not operational_candidate_ok(primary)
+                            or memory.get("distinct_rescue_attempted")
+                            or (solid_rescue and solid_lower_rescue_attempted)
+                        ):
+                            # The stale rescue invitation never authorizes a
+                            # normal call. Re-evaluate normal retries next frame.
+                            memory.pop("pending_distinct_rescue")
+                            reason = "distinct_target_rescue_unavailable"
+                            vlm_attempt_skip_reason_counts[reason] = vlm_attempt_skip_reason_counts.get(reason, 0) + 1
+                            last_vlm_skip_reason = reason
+                            continue
+                    call_cost = 1 if rescue_context is not None else full_evaluation_cost
+                    if not vlm_budget.allows(call_cost):
+                        reason = "max_total_vlm_calls_reached"
+                        vlm_skip_reason_counts[reason] = vlm_skip_reason_counts.get(reason, 0) + 1
+                        last_vlm_skip_reason = reason
+                        continue
+                    check_search_deadline(search_deadline_mono)
+                    if rescue_context is not None:
+                        memory.pop("pending_distinct_rescue")
+                        if solid_rescue:
+                            solid_lower_rescue_attempted = True
+                    vlm_send_candidate_count += 1
+                    if int(memory.get("person_vlm_call_count", 0) or 0) > 0:
+                        vlm_retry_count += 1
+                    vlm_send_reason_counts[_reason] = vlm_send_reason_counts.get(_reason, 0) + 1
                     print(
                         f"[MS2_VLM_SEND] memory={memory_id} track={track_id} reason={_reason} "
                         f"quality={float(memory.get('best_crop_score', 0.0) or 0.0):.3f} "
                         f"target_color={float(memory.get('best_crop_target_color_score', 0.0) or 0.0):.3f}",
                         flush=True,
                     )
-                    rescue_context = memory.pop("pending_distinct_rescue", None)
-                    if (
-                        rescue_context
-                        and rescue_context.get("policy", {}).get("rescue_branch") == "solid_direct_upper"
-                    ):
-                        if solid_lower_rescue_attempted:
-                            rescue_context = None
-                        else:
-                            # Reserve the single supplemental call across all memories.
-                            solid_lower_rescue_attempted = True
                     candidate = call_person_vlm_for_candidate(
                         frame=best_frame,
                         det=best_det,
@@ -4944,15 +5054,15 @@ def run_milestone2_search(
                         args=args,
                         deadline_mono=search_deadline_mono,
                         rescue_context=rescue_context,
-                        request_index=vlm_call_count + 1,
+                        request_index=vlm_budget.count + 1,
+                        budget=vlm_budget,
                     )
                     best_capture_candidate = better_capture_candidate(
                         best_capture_candidate, candidate
                     )
                     record_candidate_evaluations(candidate)
-                    vlm_call_count += 1
                     used_vlm_memory_ids.add(memory_id)
-                    memory["person_vlm_call_count"] = int(memory.get("person_vlm_call_count", 0) or 0) + 1
+                    record_person_vlm_attempt(memory, candidate)
                     memory["person_vlm_last_time"] = float(time_sec)
                     memory["person_vlm_last_quality"] = float(memory.get("best_crop_score", 0.0) or 0.0)
                     if not memory.get("distinct_rescue_attempted"):
@@ -4974,7 +5084,7 @@ def run_milestone2_search(
                 accept_quality_ok, accept_quality_reasons = accepted_candidate_quality_ok(candidate, args)
                 reliability_ok, reliability_reasons = accepted_candidate_reliability_ok(candidate, target, args)
                 candidate_decision = str(candidate["match"].get("decision", "unknown"))
-                operational_ok = not candidate_required_vlm_failures(candidate)
+                operational_ok = operational_candidate_ok(candidate)
                 if candidate.get("distinct_target_rescue", {}).get("attempted"):
                     # Retain the retry even if its score is lower than the old best.
                     distinct_target_rescue_evaluations.append({
@@ -5005,6 +5115,7 @@ def run_milestone2_search(
                     reliability_ok=reliability_ok,
                     operational_ok=operational_ok,
                 ):
+                    check_search_deadline(search_deadline_mono)
                     accepted_candidates_by_memory[memory_id] = candidate
                     best_person_candidate = better_ms2_candidate(best_person_candidate, candidate)
                     found_result = save_person_match_success_artifacts(
@@ -5041,7 +5152,7 @@ def run_milestone2_search(
                 and subject_type == "mannequin"
                 and bool(getattr(args, "enable_mannequin_full_frame_fallback", True))
                 and len(dets) == 0
-                and call_budget_available(vlm_call_count, args.max_total_vlm_calls)
+                and vlm_budget.allows(full_evaluation_cost)
                 and time_sec - last_mannequin_fallback_time >= float(getattr(args, "mannequin_fallback_interval_sec", 3.0))
             ):
                 last_mannequin_fallback_time = time_sec
@@ -5054,6 +5165,7 @@ def run_milestone2_search(
                     dirs=dirs,
                     args=args,
                     deadline_mono=search_deadline_mono,
+                    budget=vlm_budget,
                 )
                 evaluation = fallback_result["evaluation"]
                 record_vlm_evaluation(
@@ -5064,7 +5176,6 @@ def run_milestone2_search(
                 if evaluation["state"] == VLM_EVAL_REQUIRED_FAILURE:
                     vlm_error_diagnostics.append(dict(evaluation))
                 candidate = fallback_result["candidate"]
-                vlm_call_count += 1
                 if candidate is not None:
                     for stage, state in candidate.get("vlm_evaluations", {}).items():
                         if stage != "mannequin_full_frame":
@@ -5073,7 +5184,14 @@ def run_milestone2_search(
                     best_candidate = better_candidate(best_candidate, candidate)
                     accept_quality_ok, accept_quality_reasons = accepted_candidate_quality_ok(candidate, args)
                     reliability_ok, reliability_reasons = accepted_candidate_reliability_ok(candidate, target, args)
-                    if accepted_decision(str(candidate["match"].get("decision", "unknown")), args.decision_accept) and accept_quality_ok and reliability_ok:
+                    if person_match_ready_for_photo_success(
+                        candidate,
+                        args,
+                        quality_ok=accept_quality_ok,
+                        reliability_ok=reliability_ok,
+                        operational_ok=operational_candidate_ok(candidate),
+                    ):
+                        check_search_deadline(search_deadline_mono)
                         best_person_candidate = better_ms2_candidate(best_person_candidate, candidate)
                         found_result = save_person_match_success_artifacts(
                             dirs=dirs,
@@ -5153,7 +5271,6 @@ def run_milestone2_search(
             "searched_to_sec": round(searched_to_sec, 3),
             "search_until_found": bool(search_until_found),
             "max_search_runtime_sec": max_search_runtime_sec,
-            "vlm_call_count": vlm_call_count,
             "front_vlm_call_count": front_vlm_call_count,
             "front_fast_check_count": front_fast_check_count,
             "front_fast_accept_count": front_fast_accept_count,
@@ -5232,6 +5349,7 @@ def run_milestone2_search(
         "result_json_path": str(result_json_path),
         "summary_json_path": str(summary_json_path),
         "stop_reason": stop_reason,
+        "vlm_call_count": vlm_budget.count,
         "vlm_health": vlm_health,
         "vlm_error_diagnostics": vlm_error_diagnostics,
         "camera_recording": search_recording_summary,
@@ -5265,7 +5383,7 @@ def run_milestone2_search(
         "frames_processed": frames_processed,
         "detections_total": detections_total,
         "memory_count": len(person_memories),
-        "vlm_call_count": vlm_call_count,
+        "vlm_call_count": vlm_budget.count,
         "front_vlm_call_count": front_vlm_call_count,
         "front_fast_check_count": front_fast_check_count,
         "front_fast_accept_count": front_fast_accept_count,
@@ -5293,7 +5411,7 @@ def run_milestone2_search(
         "best_front_photo_candidate": candidate_summary(best_front_photo_candidate),
         "front_photo_candidates": [candidate_summary(candidate) for candidate in front_photo_candidates],
         "front_check_counts_by_memory": {str(k): int(v) for k, v in sorted(front_check_counts_by_memory.items())},
-        "max_total_vlm_calls": int(args.max_total_vlm_calls),
+        "max_total_vlm_calls": vlm_budget.limit,
         "max_front_vlm_calls": int(args.max_front_vlm_calls),
         "front_retry_interval_sec": float(args.front_retry_interval_sec),
         "front_fast_local_gate": bool(getattr(args, "front_fast_local_gate", True)),
@@ -5347,7 +5465,10 @@ def run_milestone2_search(
     write_json(summary_json_path, summary)
     print(f"out_dir: {dirs['root']}")
     print(f"milestone2_result: {dirs['root'] / 'milestone2_result.json'}")
-    print(f"found: {result.get('found')} / decision: {result.get('decision')} / score: {result.get('final_score')}")
+    result_line = f"found: {result.get('found')} / decision: {result.get('decision')} / score: {result.get('final_score')}"
+    if input_mode == "video":
+        result_line += f" / status: {result['status']} / stop_reason: {stop_reason}"
+    print(result_line)
     return result
 
 
